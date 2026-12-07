@@ -128,6 +128,8 @@ type Transition struct {
 	Session            *Session
 	Attempt            Attempt
 	ConfirmedEmail     string
+	ResetAttempts      bool
+	ConsumedAttempts   []string
 	AuthTransition     int64
 	RecordRevocation   bool
 	Revocation         *Revocation
@@ -349,6 +351,9 @@ func transition(s *Snapshot, c Transition, now int64) (bool, error) {
 			return false, nil
 		}
 		if c.Kind == SetSession && (s.Session == nil || s.Session.UserID != c.Session.UserID || s.Session.SessionID != c.Session.SessionID) {
+			if c.ResetAttempts || s.Session != nil && s.Session.UserID != c.Session.UserID {
+				s.Attempts = nil
+			}
 			s.AuthGeneration++
 			s.CachedReads = nil
 		}
@@ -357,8 +362,10 @@ func transition(s *Snapshot, c Transition, now int64) (bool, error) {
 		if c.Kind == SetSession {
 			s.AuthInFlight = nil
 		}
-		if c.ConfirmedEmail != "" {
-			s.Attempts = slices.DeleteFunc(s.Attempts, func(a Attempt) bool { return a.Email == c.ConfirmedEmail })
+		if c.ConfirmedEmail != "" || len(c.ConsumedAttempts) > 0 {
+			s.Attempts = slices.DeleteFunc(s.Attempts, func(a Attempt) bool {
+				return a.Email == c.ConfirmedEmail || slices.Contains(c.ConsumedAttempts, a.ID)
+			})
 		}
 	case BeginAuth:
 		if s.Session == nil {

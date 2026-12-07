@@ -44,6 +44,8 @@ func callRequiredAuth(ctx context.Context, transport *chickinfry.HTTPTransport, 
 		return client.Auth.VerifyEmail(ctx, required.AuthVerifyEmailInput(typed))
 	case "auth.signin":
 		return callTyped(ctx, client.Auth.Signin, input)
+	case "auth.logout":
+		return callTyped(ctx, client.Auth.Logout, input)
 	default:
 		return nil, driver.Unimplemented()
 	}

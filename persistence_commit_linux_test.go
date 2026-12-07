@@ -602,7 +602,7 @@ func TestAuthenticationTransitionFailureAndUnknownOutcome(t *testing.T) {
 	if restored, err := restarted.device.read(t.Context()); restored != (SessionCredentials{}) || !errors.Is(err, errDeviceSessionBusy) {
 		t.Fatal("unknown authentication restored previous account")
 	}
-	if err := transport.finishDeviceAuthFailure(t.Context(), expected); err != nil {
+	if err := transport.finishDeviceAuth(t.Context(), expected, false); err != nil {
 		t.Fatal("definite failure cleanup failed")
 	}
 	current, err := restarted.device.read(t.Context())
@@ -617,13 +617,13 @@ func TestAuthenticationTransitionFailureAndUnknownOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatal("second capture failed")
 	}
-	if err := transport.finishDeviceAuthFailure(t.Context(), second); err != nil {
+	if err := transport.finishDeviceAuth(t.Context(), second, false); err != nil {
 		t.Fatal("second cleanup failed")
 	}
 	if restored, err := restarted.device.read(t.Context()); restored != (SessionCredentials{}) || !errors.Is(err, errDeviceSessionBusy) {
 		t.Fatal("another unresolved authentication lost its guard")
 	}
-	if err := transport.finishDeviceAuthFailure(t.Context(), first); err != nil {
+	if err := transport.finishDeviceAuth(t.Context(), first, false); err != nil {
 		t.Fatal("first cleanup failed")
 	}
 	protected := deviceTestDirectory(t, directory)

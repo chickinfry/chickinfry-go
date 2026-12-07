@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -109,6 +110,10 @@ type sessionDevice struct {
 	directory              string
 	memory                 *SessionCredentials
 	memoryAuthGeneration   int64
+	memoryAttempts         []device.Attempt
+	attemptsAuthGeneration int64
+	consumedAttempts       map[string]bool
+	finishedSignup         map[int64]int64
 	observedAuthGeneration int64
 	blocked                error
 }
@@ -192,6 +197,9 @@ func (d *sessionDevice) loadAuthState(ctx context.Context) (device.Snapshot, err
 	defer store.Close()
 	state, err := store.Read(ctx)
 	if err == nil {
+		state, err = d.releaseFinishedSignups(ctx, store, state)
+	}
+	if err == nil {
 		if state.AuthGeneration < d.observedAuthGeneration {
 			return device.Snapshot{}, &OperationError{Code: "device_storage_corrupt"}
 		}
@@ -199,6 +207,48 @@ func (d *sessionDevice) loadAuthState(ctx context.Context) (device.Snapshot, err
 	}
 	return state, storageError(err)
 }
+func (d *sessionDevice) releaseFinishedSignups(
+	ctx context.Context, store device.Store, state device.Snapshot,
+) (device.Snapshot, error) {
+	for range maxLocalCommitAttempts {
+		conflict := false
+		for marker, generation := range d.finishedSignup {
+			if generation != state.AuthGeneration || !slices.Contains(state.AuthInFlight, marker) {
+				delete(d.finishedSignup, marker)
+				continue
+			}
+			next, applied, err := store.Apply(ctx, device.Transition{
+				Kind: device.EndAuth, ExpectedGeneration: state.Generation, AuthTransition: marker,
+			})
+			if err != nil {
+				continue
+			}
+			if !applied {
+				conflict = true
+				state, err = store.Read(ctx)
+				if err != nil {
+					d.memory = nil
+					if volatileStorageFailure(err) {
+						return device.Snapshot{}, errDeviceSessionBusy
+					}
+					return device.Snapshot{}, err
+				}
+				break
+			}
+			delete(d.finishedSignup, marker)
+			state = next
+		}
+		if !conflict {
+			state.AuthInFlight = slices.DeleteFunc(slices.Clone(state.AuthInFlight), func(marker int64) bool {
+				generation, ok := d.finishedSignup[marker]
+				return ok && generation == state.AuthGeneration
+			})
+			return state, nil
+		}
+	}
+	return device.Snapshot{}, errDeviceSessionBusy
+}
+
 func (d *sessionDevice) readView(ctx context.Context) (sessionView, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -234,20 +284,69 @@ func (d *sessionDevice) read(ctx context.Context) (SessionCredentials, error) {
 	return view.credentials, err
 }
 
-// RecoverSignupAttempt restores the only pending attempt for the generated SDK's
-// default screen. An ambiguous selection is left to the application.
+// RecoverSignupAttempt restores the only valid pending attempt in device storage.
+// It returns an empty ID when selection is ambiguous or no attempt remains.
 func (transport *HTTPTransport) RecoverSignupAttempt(ctx context.Context) (string, error) {
 	d := transport.device
-	if d == nil {
-		return "", nil
+	if d == nil || d.scope.Environment == "" {
+		return "", &ClientError{Code: CodeUnimplemented, Message: "device signup storage is not attached"}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	state, err := d.loadAuthState(ctx)
-	if err != nil || len(state.Attempts) != 1 || state.Attempts[0].Screen != "default" {
+	if err != nil {
 		return "", err
 	}
-	return state.Attempts[0].ID, nil
+	attempts := d.pendingAttempts(state)
+	if len(attempts) != 1 {
+		return "", nil
+	}
+	return attempts[0].ID, nil
+}
+
+func (d *sessionDevice) pendingAttempts(state device.Snapshot) []device.Attempt {
+	now := time.Now().UnixMilli()
+	if d.attemptsAuthGeneration != state.AuthGeneration || now < state.LastObservedAt {
+		d.memoryAttempts = nil
+		d.consumedAttempts = nil
+	}
+	d.memoryAttempts = slices.DeleteFunc(d.memoryAttempts, func(attempt device.Attempt) bool {
+		return now < attempt.StartedAt || now-attempt.StartedAt >= (24*time.Hour).Milliseconds()
+	})
+	d.pruneConsumedAttempts(state)
+	attempts := slices.DeleteFunc(slices.Clone(state.Attempts), func(attempt device.Attempt) bool {
+		return d.consumedAttempts[attempt.ID]
+	})
+	for _, memory := range d.memoryAttempts {
+		if !slices.ContainsFunc(attempts, func(saved device.Attempt) bool { return saved.ID == memory.ID }) {
+			attempts = append(attempts, memory)
+		}
+	}
+	return attempts
+}
+
+func (d *sessionDevice) pruneConsumedAttempts(state device.Snapshot) {
+	maps.DeleteFunc(d.consumedAttempts, func(id string, _ bool) bool {
+		return !slices.ContainsFunc(state.Attempts, func(attempt device.Attempt) bool {
+			return attempt.ID == id
+		})
+	})
+}
+
+func (d *sessionDevice) rememberFinishedSignup(expected authCommit) {
+	if expected.AuthTransition == 0 {
+		return
+	}
+	if d.finishedSignup == nil {
+		d.finishedSignup = map[int64]int64{}
+	}
+	d.finishedSignup[expected.AuthTransition] = expected.AuthGeneration
+}
+
+func (d *sessionDevice) forgetMemorySignup(id string) {
+	d.memoryAttempts = slices.DeleteFunc(d.memoryAttempts, func(item device.Attempt) bool {
+		return item.ID == id
+	})
 }
 
 func (transport *HTTPTransport) saveSignupAttempt(ctx context.Context, expected authCommit, attempt device.Attempt) error {
@@ -256,40 +355,110 @@ func (transport *HTTPTransport) saveSignupAttempt(ctx context.Context, expected 
 	defer d.mu.Unlock()
 	store, err := d.open(ctx)
 	if err != nil {
+		d.rememberFinishedSignup(expected)
 		return err
 	}
 	defer store.Close()
 	for range maxLocalCommitAttempts {
 		state, err := store.Read(ctx)
 		if err != nil {
+			d.rememberFinishedSignup(expected)
 			return storageError(err)
 		}
 		if state.AuthGeneration != expected.AuthGeneration || expected.AuthTransition != 0 && !slices.Contains(state.AuthInFlight, expected.AuthTransition) {
 			return &ClientError{Code: CodeUnauthenticated, Message: "session changed"}
 		}
+		if d.memory != nil && d.memoryAuthGeneration == state.AuthGeneration &&
+			(d.memory.SessionID != expected.SessionID || d.memory.UserID != expected.UserID) {
+			d.rememberFinishedSignup(expected)
+			_, _ = d.releaseFinishedSignups(ctx, store, state)
+			return &ClientError{Code: CodeUnauthenticated, Message: "session changed"}
+		}
 		attempt.Sequence = state.Generation + 1
-		for _, previous := range state.Attempts {
-			if previous.ID == attempt.ID {
-				attempt.Sequence = previous.Sequence
-				break
+		kind := device.SaveAttempt
+		index := slices.IndexFunc(state.Attempts, func(saved device.Attempt) bool { return saved.ID == attempt.ID })
+		if index >= 0 {
+			previous := state.Attempts[index]
+			if previous.Email != attempt.Email {
+				d.rememberFinishedSignup(expected)
+				return &OperationError{Code: "device_storage_corrupt"}
+			}
+			attempt = previous
+			d.forgetMemorySignup(attempt.ID)
+			if expected.AuthTransition == 0 {
+				return nil
+			}
+			kind = device.EndAuth
+		} else if d.attemptsAuthGeneration == state.AuthGeneration {
+			for _, previous := range d.memoryAttempts {
+				if previous.ID == attempt.ID && previous.Email == attempt.Email {
+					attempt.StartedAt = min(attempt.StartedAt, previous.StartedAt)
+					break
+				}
 			}
 		}
 		_, applied, err := store.Apply(ctx, device.Transition{
-			Kind: device.SaveAttempt, ExpectedGeneration: state.Generation, Attempt: attempt, AuthTransition: expected.AuthTransition,
+			Kind: kind, ExpectedGeneration: state.Generation, Attempt: attempt, AuthTransition: expected.AuthTransition,
 		})
 		if volatileStorageFailure(err) {
-			// The generated SDK retains the result in memory for this execution.
+			if failure, ok := errors.AsType[*device.Error](err); ok && failure.CommitUnknown {
+				latest, readErr := store.Read(ctx)
+				if readErr != nil {
+					d.rememberFinishedSignup(expected)
+					return storageError(readErr)
+				}
+				if latest.AuthGeneration != expected.AuthGeneration {
+					return &ClientError{Code: CodeUnauthenticated, Message: "session changed"}
+				}
+				if slices.ContainsFunc(latest.Attempts, func(saved device.Attempt) bool {
+					return saved.ID == attempt.ID && saved.Email == attempt.Email && saved.StartedAt == attempt.StartedAt
+				}) && !slices.Contains(latest.AuthInFlight, expected.AuthTransition) {
+					d.forgetMemorySignup(attempt.ID)
+					return nil
+				}
+				state = latest
+			}
+			if expected.AuthTransition != 0 {
+				if !slices.Contains(state.AuthInFlight, expected.AuthTransition) {
+					return &ClientError{Code: CodeUnauthenticated, Message: "session changed"}
+				}
+				_, released, releaseErr := store.Apply(ctx, device.Transition{
+					Kind: device.EndAuth, ExpectedGeneration: state.Generation,
+					AuthTransition: expected.AuthTransition,
+				})
+				if volatileStorageFailure(releaseErr) {
+					d.rememberFinishedSignup(expected)
+				} else if releaseErr != nil {
+					return storageError(releaseErr)
+				} else if !released {
+					continue
+				}
+			}
+			if kind == device.EndAuth {
+				return nil
+			}
+			d.pendingAttempts(state)
+			d.attemptsAuthGeneration = state.AuthGeneration
+			if !slices.ContainsFunc(d.memoryAttempts, func(saved device.Attempt) bool { return saved.ID == attempt.ID }) {
+				d.memoryAttempts = append(d.memoryAttempts, attempt)
+			}
 			return nil
 		}
 		if err != nil || applied {
+			if applied && err == nil {
+				d.forgetMemorySignup(attempt.ID)
+			} else {
+				d.rememberFinishedSignup(expected)
+			}
 			return storageError(err)
 		}
 	}
+	d.rememberFinishedSignup(expected)
 	return &OperationError{Code: "device_storage_unavailable"}
 }
 
 // captureDeviceAuth guards the previous session before the RPC; definite failures
-// call finishDeviceAuthFailure, while successes call saveDeviceSession.
+// release the authentication marker, while session successes call saveDeviceSession.
 func (transport *HTTPTransport) captureDeviceAuth(ctx context.Context, attemptID string) (authCommit, error) {
 	if transport.device == nil {
 		expected := authCommit{AttemptID: attemptID}
@@ -341,13 +510,19 @@ func (transport *HTTPTransport) captureDeviceAuth(ctx context.Context, attemptID
 	}
 	return authCommit{}, &OperationError{Code: "device_storage_unavailable"}
 }
-func (transport *HTTPTransport) finishDeviceAuthFailure(ctx context.Context, expected authCommit) error {
+func (transport *HTTPTransport) finishDeviceAuth(ctx context.Context, expected authCommit, signupAccepted bool) (result error) {
 	if transport.device == nil || expected.AuthTransition == 0 {
 		return nil
 	}
 	d := transport.device
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer func() {
+		if signupAccepted && volatileStorageFailure(result) {
+			d.rememberFinishedSignup(expected)
+			result = nil
+		}
+	}()
 	store, err := d.open(ctx)
 	if err != nil {
 		return err
@@ -402,14 +577,14 @@ func (d *sessionDevice) commitFailure(ctx context.Context, store device.Store, e
 	}
 	return false, storageError(err)
 }
-func matchingAuthCommit(state device.Snapshot, expected authCommit, confirmedEmail string) (bool, string) {
+func (d *sessionDevice) matchingAuthCommit(state device.Snapshot, expected authCommit, confirmedEmail string) (bool, string) {
 	if state.AuthGeneration != expected.AuthGeneration {
 		return false, ""
 	}
 	if expected.AttemptID == "" {
 		return true, confirmedEmail
 	}
-	for _, attempt := range state.Attempts {
+	for _, attempt := range d.pendingAttempts(state) {
 		if attempt.ID == expected.AttemptID {
 			return true, attempt.Email
 		}
@@ -455,16 +630,26 @@ func (d *sessionDevice) installDeviceSession(ctx context.Context, store device.S
 		if err != nil {
 			return false, storageError(err)
 		}
-		matches, email := matchingAuthCommit(state, expected, confirmedEmail)
+		matches, email := d.matchingAuthCommit(state, expected, confirmedEmail)
 		if !matches {
 			return d.discardConsumedAttempt(ctx, store, expected)
 		}
-		written, applied, err := store.Apply(ctx, device.Transition{Kind: device.SetSession, ExpectedGeneration: state.Generation, Session: session, ConfirmedEmail: email})
+		d.pruneConsumedAttempts(state)
+		written, applied, err := store.Apply(ctx, device.Transition{
+			Kind: device.SetSession, ExpectedGeneration: state.Generation, Session: session,
+			ConfirmedEmail: email, ResetAttempts: expected.UserID != "" && expected.UserID != session.UserID,
+			ConsumedAttempts: slices.Sorted(maps.Keys(d.consumedAttempts)),
+		})
 		if err != nil {
-			return d.commitFailure(ctx, store, err, credentials, session, state)
+			adopted, failure := d.commitFailure(ctx, store, err, credentials, session, state)
+			if adopted {
+				d.excludeConsumedAttempts(state, email, expected.UserID, session.UserID)
+			}
+			return adopted, failure
 		}
 		if applied {
 			d.observedAuthGeneration = written.AuthGeneration
+			d.memoryAttempts = slices.DeleteFunc(d.memoryAttempts, func(attempt device.Attempt) bool { return attempt.Email == email })
 			d.memory = nil
 			return true, nil
 		}
@@ -473,12 +658,31 @@ func (d *sessionDevice) installDeviceSession(ctx context.Context, store device.S
 	if err != nil {
 		return false, storageError(err)
 	}
-	if matches, _ := matchingAuthCommit(state, expected, confirmedEmail); !matches {
+	matches, email := d.matchingAuthCommit(state, expected, confirmedEmail)
+	if !matches {
 		return d.discardConsumedAttempt(ctx, store, expected)
 	}
+	d.excludeConsumedAttempts(state, email, expected.UserID, session.UserID)
 	d.retainSession(credentials, expected.AuthGeneration)
 	return true, nil
 }
+func (d *sessionDevice) excludeConsumedAttempts(state device.Snapshot, email, previousUser, userID string) {
+	d.pendingAttempts(state)
+	d.attemptsAuthGeneration = state.AuthGeneration
+	if d.consumedAttempts == nil {
+		d.consumedAttempts = map[string]bool{}
+	}
+	switching := previousUser != "" && previousUser != userID
+	for _, attempt := range state.Attempts {
+		if switching || attempt.Email == email {
+			d.consumedAttempts[attempt.ID] = true
+		}
+	}
+	d.memoryAttempts = slices.DeleteFunc(d.memoryAttempts, func(attempt device.Attempt) bool {
+		return switching || attempt.Email == email
+	})
+}
+
 func (transport *HTTPTransport) saveDeviceSession(ctx context.Context, credentials SessionCredentials, expected authCommit, confirmedEmail string) (bool, error) {
 	if transport.device == nil {
 		if memory, ok := transport.session.(*MemoryStore); ok {
@@ -882,6 +1086,9 @@ func (d *sessionDevice) logout(ctx context.Context) (credentials SessionCredenti
 	defer d.mu.Unlock()
 	defer func() {
 		d.memory = nil
+		d.memoryAttempts = nil
+		d.consumedAttempts = nil
+		d.finishedSignup = nil
 		d.blocked = result
 	}()
 	store, err := openDevice(ctx, d.scope, d.directory)
@@ -1054,7 +1261,7 @@ func (transport *HTTPTransport) invokeDevice(ctx context.Context, operation stri
 			}
 			if expected.AuthGeneration != view.authGeneration || expected.SessionID != view.credentials.SessionID {
 				failure := &ClientError{Code: CodeUnauthenticated, Message: "session changed"}
-				return errors.Join(failure, transport.finishDeviceAuthFailure(context.WithoutCancel(ctx), expected))
+				return errors.Join(failure, transport.finishDeviceAuth(context.WithoutCancel(ctx), expected, false))
 			}
 			started := time.Now().UnixMilli()
 			adopt = func(data []byte, status int) error {
@@ -1066,12 +1273,13 @@ func (transport *HTTPTransport) invokeDevice(ctx context.Context, operation stri
 						Accepted bool   `json:"accepted"`
 						Attempt  string `json:"attempt"`
 					}
-					if json.Unmarshal(data, &signup) == nil && signup.Accepted && signup.Attempt != "" && authInput.Email != "" {
+					accepted := json.Unmarshal(data, &signup) == nil && signup.Accepted && signup.Attempt != ""
+					if accepted && transport.device.scope.Environment != "" && authInput.Email != "" {
 						return transport.saveSignupAttempt(context.WithoutCancel(ctx), expected, device.Attempt{
 							ID: signup.Attempt, Screen: "default", Email: authInput.Email, StartedAt: started,
 						})
 					}
-					return transport.finishDeviceAuthFailure(context.WithoutCancel(ctx), expected)
+					return transport.finishDeviceAuth(context.WithoutCancel(ctx), expected, accepted)
 				}
 				if decodeErr != nil || !validCredentials(next) {
 					return &ClientError{Code: CodeInternal, Message: "invalid operation response", Status: new(status), OutcomeUnknown: true}
@@ -1100,10 +1308,10 @@ func (transport *HTTPTransport) invokeDevice(ctx context.Context, operation stri
 	}
 	err = transport.invokeOnce(ctx, operation, input, output, credentials.AccessToken, nil, adopt)
 	if remote, ok := errors.AsType[*OperationError](err); ok && remote.Status >= 400 && remote.Status < 500 {
-		return errors.Join(err, transport.finishDeviceAuthFailure(context.WithoutCancel(ctx), expected))
+		return errors.Join(err, transport.finishDeviceAuth(context.WithoutCancel(ctx), expected, false))
 	}
 	if local, ok := errors.AsType[*ClientError](err); ok && !local.OutcomeUnknown {
-		return errors.Join(err, transport.finishDeviceAuthFailure(context.WithoutCancel(ctx), expected))
+		return errors.Join(err, transport.finishDeviceAuth(context.WithoutCancel(ctx), expected, false))
 	}
 	return err
 }
@@ -1112,7 +1320,10 @@ func (d *sessionDevice) attemptEmail(ctx context.Context, id string) (string, er
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	state, err := d.loadAuthState(ctx)
-	for _, attempt := range state.Attempts {
+	if err != nil {
+		return "", err
+	}
+	for _, attempt := range d.pendingAttempts(state) {
 		if attempt.ID == id {
 			return attempt.Email, nil
 		}

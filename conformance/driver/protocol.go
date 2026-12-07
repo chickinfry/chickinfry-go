@@ -195,9 +195,10 @@ func Fixture(ctx context.Context) string {
 }
 
 type clientBinding struct {
-	http    *chickinfry.HTTPTransport
-	fixture string
-	store   *storeBinding
+	http                    *chickinfry.HTTPTransport
+	fixture                 string
+	store                   *storeBinding
+	deviceDir, deviceOrigin string
 }
 
 type server struct {
@@ -401,6 +402,9 @@ func (s *server) handshake(req request) error {
 		available = append(available, "realtime-v1")
 	} else if !slices.Contains(args.ProtocolVersions, 1) {
 		return failure("driver", "protocol_mismatch")
+	}
+	if slices.Contains(args.RequiredCapabilities, "signup.device") && supportsSession() {
+		available = append(available, "signup.device")
 	}
 	for _, capability := range args.RequiredCapabilities {
 		if !slices.Contains(available, capability) {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,6 +39,7 @@ type args struct {
 	IncludeTrace     *bool             `json:"includeTrace"`
 	CallID           string            `json:"callId"`
 	AfterSequence    *uint64           `json:"afterSequence"`
+	DeviceDir        string            `json:"deviceDir"`
 }
 
 var fields = map[string][]string{
@@ -49,7 +52,7 @@ var fields = map[string][]string{
 	"realtime.hold-dispatch":    {},
 	"realtime.release-dispatch": {},
 
-	"client.create":        {"clientRef", "origin", "storeRef", "bearerRef", "requestTimeoutMs", "fixture", "transport"},
+	"client.create":        {"clientRef", "origin", "storeRef", "bearerRef", "requestTimeoutMs", "fixture", "transport", "deviceDir"},
 	"client.copy":          {"sourceClientRef", "clientRef", "bearerRef"},
 	"client.call":          {"clientRef", "operation", "input", "inputRefs", "outputRefs"},
 	"client.observe":       {"callId", "afterSequence"},
@@ -57,6 +60,8 @@ var fields = map[string][]string{
 	"session.store.write":  {"storeRef", "accessRef", "refreshRef", "recordRef"},
 	"session.store.read":   {"storeRef", "includeTrace"},
 	"barrier.arm":          {"barrierRef", "point", "participants"},
+	"signup.store.read":    {"clientRef"},
+	"signup.store.expire":  {"clientRef"},
 }
 
 func (s *server) dispatch(req request) *Error {
@@ -152,6 +157,23 @@ func (s *server) dispatch(req request) *Error {
 			if constructorErr != nil {
 				return constructorErr
 			}
+			if a.DeviceDir != "" {
+				cwd, cwdErr := os.Getwd()
+				if cwdErr != nil || a.DeviceDir != filepath.Join(cwd, "signup-device") ||
+					a.CaseID != "C-11" || fixture != "requiredAuth" || hasStore || hasBearer {
+					return failure("driver", "invalid_args")
+				}
+				transport, err = chickinfry.NewHTTPWithOptions(a.Origin, chickinfry.Options{
+					Timeout: time.Duration(a.RequestTimeoutMS) * time.Millisecond,
+					Persist: chickinfry.Persist{Dir: a.DeviceDir},
+				})
+				if err == nil {
+					transport, err = transport.WithDeviceScope("conformance", "conformance", "default")
+				}
+				if err != nil {
+					return normalize(err)
+				}
+			}
 		}
 		if a.BearerRef != "" {
 			token, e := s.credentials.resolve(a.BearerRef)
@@ -191,12 +213,14 @@ func (s *server) dispatch(req request) *Error {
 				return list(ctx)
 			}
 		}
-		s.clients[a.ClientRef] = &clientBinding{http: transport, fixture: fixture, store: store}
+		s.clients[a.ClientRef] = &clientBinding{http: transport, fixture: fixture, store: store, deviceDir: a.DeviceDir, deviceOrigin: a.Origin}
 		result := map[string]any{"clientRef": a.ClientRef}
 		if constructorNetworkRequests != nil {
 			result["constructorNetworkRequests"] = constructorNetworkRequests
 		}
 		s.reply(req.ID, result, nil)
+	case "signup.store.read", "signup.store.expire":
+		return s.signupStore(req, a)
 	case "session.store.create", "session.store.write", "session.store.read":
 		return s.sessionStore(req, a)
 	case "barrier.arm":
