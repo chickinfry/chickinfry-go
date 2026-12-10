@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/chickinfry/chickinfry-go/server/host"
@@ -127,5 +128,64 @@ func TestAuthHookTransactionOnlyExecutesAndRevokesCopies(t *testing.T) {
 	}
 	if len(operations) != 1 {
 		t.Fatalf("closing a borrowed callback touched the host: %v", operations)
+	}
+}
+
+func TestTransactionBeginNegotiatesShareLockWithOldHosts(t *testing.T) {
+	const optIn, original = `{"rid":1,"op":"begin","includeCapabilities":true}`, `{"rid":1,"op":"begin"}`
+	const rollback = `{"rid":1,"op":"rollback","lease":7}`
+	transportFailure := errors.New("transport failed")
+	for _, test := range []struct {
+		name      string
+		replies   []string
+		begins    []string
+		rollbacks []string
+		share     bool
+		fails     bool
+	}{
+		{"opted-in host advertises", []string{`{"lease":7,"supportsShareLock":true}`}, []string{optIn}, nil, true, false},
+		{"opted-in host declines", []string{`{"lease":7,"supportsShareLock":false}`}, []string{optIn}, nil, false, false},
+		{"host ignoring the opt-in", []string{`{"lease":7}`}, []string{optIn}, nil, false, false},
+		{"strict old host", []string{`{"error":"invalid_host_call"}`, `{"lease":7}`}, []string{optIn, original}, nil, false, false},
+		{"old host retry cannot advertise", []string{`{"error":"invalid_host_call"}`, `{"lease":7,"supportsShareLock":true}`}, []string{optIn, original}, []string{rollback}, false, true},
+		{"old host retry fails once", []string{`{"error":"invalid_host_call"}`, `{"error":"invalid_host_call"}`}, []string{optIn, original}, nil, false, true},
+		{"database failure", []string{`{"error":"database_failed"}`}, []string{optIn}, nil, false, true},
+		{"status-bearing error", []string{`{"error":"invalid_host_call","status":500}`}, []string{optIn}, nil, false, true},
+		{"malformed capability", []string{`{"lease":7,"supportsShareLock":"yes"}`}, []string{optIn}, []string{rollback}, false, true},
+		{"unknown capability field", []string{`{"lease":7,"other":true}`}, []string{optIn}, []string{rollback}, false, true},
+		{"transport failure", []string{""}, []string{optIn}, nil, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			begins := []string{}
+			sent := []string{}
+			connection := New(1)
+			connection.call = func(_ string, input any) ([]byte, error) {
+				frame, _ := json.Marshal(input)
+				sent = append(sent, string(frame))
+				if !strings.Contains(string(frame), `"op":"begin"`) {
+					return []byte(`{}`), nil
+				}
+				begins = append(begins, string(frame))
+				reply := test.replies[len(begins)-1]
+				if reply == "" {
+					return nil, transportFailure
+				}
+				return []byte(reply), nil
+			}
+			share := false
+			err := connection.Transaction(func(tx *Connection) error {
+				share = tx.SupportsShareLock()
+				return nil
+			})
+			var rollbacks []string
+			for _, frame := range sent {
+				if strings.Contains(frame, `"op":"rollback"`) {
+					rollbacks = append(rollbacks, frame)
+				}
+			}
+			if (err != nil) != test.fails || share != test.share || !reflect.DeepEqual(begins, test.begins) || !reflect.DeepEqual(rollbacks, test.rollbacks) {
+				t.Fatalf("err=%v share=%v begins=%v rollbacks=%v", err, share, begins, rollbacks)
+			}
+		})
 	}
 }

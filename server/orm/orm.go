@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -103,7 +104,21 @@ type FindMany struct {
 	Where         Filter
 	OrderBy       []Order
 	Limit, Offset *int32
+	Lock          Lock
 }
+
+// Lock selects a row lock held until the enclosing transaction ends; the zero value reads without a lock.
+type Lock string
+
+// LockShare reads with PostgreSQL FOR SHARE. It requires an active transaction
+// whose host advertises shared row locks and is rejected before querying otherwise.
+const LockShare Lock = "share"
+
+// FindByIDOptions selects optional FindByID behavior.
+type FindByIDOptions struct{ Lock Lock }
+
+// maxParameters is the PostgreSQL wire protocol limit on bound values per statement.
+const maxParameters = 65535
 
 // Repository binds one generated table to a request or transaction connection.
 type Repository struct {
@@ -129,6 +144,19 @@ func (repository Repository) column(name string) (Column, error) {
 		}
 	}
 	return Column{}, errors.New("unknown ORM column")
+}
+
+func (repository Repository) lock(lock Lock) (string, error) {
+	switch lock {
+	case "":
+		return "", nil
+	case LockShare:
+		if !repository.Connection.SupportsShareLock() {
+			return "", errors.New("shared read locks require an active transaction on a connection that supports them")
+		}
+		return " for share", nil
+	}
+	return "", errors.New("unsupported ORM read lock")
 }
 
 func validate(column Column, value any) error {
@@ -314,8 +342,64 @@ func (repository Repository) key(key map[string]any, params *[]any) (string, err
 	return strings.Join(conditions, " and "), nil
 }
 
-// FindByID returns nil when the complete primary key has no row.
-func (repository Repository) FindByID(key map[string]any) (json.RawMessage, error) {
+// InsertMany writes every row with one parameterized statement and returns no rows.
+// An empty slice is a no-op; an omitted column uses its DEFAULT and a nil value binds SQL null.
+func (repository Repository) InsertMany(rows []map[string]any) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	table, err := quote(repository.Table.Name)
+	if err != nil {
+		return err
+	}
+	names := []string{}
+	for _, column := range repository.Table.Columns {
+		name, err := quote(column.Name)
+		if err != nil {
+			return err
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return errors.New("empty ORM table")
+	}
+	params, tuples := []any{}, []string{}
+	for _, row := range rows {
+		if _, _, _, err := repository.values(row, true); err != nil {
+			return err
+		}
+		placeholders := []string{}
+		for _, column := range repository.Table.Columns {
+			value, ok := row[column.Name]
+			if !ok {
+				placeholders = append(placeholders, "default")
+				continue
+			}
+			if len(params) == maxParameters {
+				return errors.New("bulk insert exceeds the database parameter limit")
+			}
+			params = append(params, value)
+			placeholders = append(placeholders, fmt.Sprintf("$%d", len(params)))
+		}
+		tuples = append(tuples, "("+strings.Join(placeholders, ", ")+")")
+	}
+	_, err = repository.Connection.Query("insert into "+table+" ("+strings.Join(names, ", ")+") values "+strings.Join(tuples, ", "), params)
+	return err
+}
+
+// FindByID returns nil when the complete primary key has no row. At most one options value is accepted.
+func (repository Repository) FindByID(key map[string]any, options ...FindByIDOptions) (json.RawMessage, error) {
+	if len(options) > 1 {
+		return nil, errors.New("FindByID accepts one options value")
+	}
+	var option FindByIDOptions
+	if len(options) == 1 {
+		option = options[0]
+	}
+	lock, err := repository.lock(option.Lock)
+	if err != nil {
+		return nil, err
+	}
 	params := []any{}
 	where, err := repository.key(key, &params)
 	if err != nil {
@@ -329,7 +413,7 @@ func (repository Repository) FindByID(key map[string]any) (json.RawMessage, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, err := repository.Connection.Query("select "+selection+" from "+table+" where "+where, params)
+	rows, err := repository.Connection.Query("select "+selection+" from "+table+" where "+where+lock, params)
 	if err != nil {
 		return nil, err
 	}
@@ -413,6 +497,10 @@ func (repository Repository) filter(filter Filter, params *[]any, depth int) (st
 
 // FindMany returns the ordered rows matching typed predicates.
 func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, error) {
+	lock, err := repository.lock(options.Lock)
+	if err != nil {
+		return nil, err
+	}
 	table, err := quote(repository.Table.Name)
 	if err != nil {
 		return nil, err
@@ -461,7 +549,51 @@ func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, erro
 			sql += fmt.Sprintf(" %s $%d", item.name, len(params))
 		}
 	}
-	return repository.Connection.Query(sql, params)
+	return repository.Connection.Query(sql+lock, params)
+}
+
+// Count returns the number of rows matching the optional filter; omitting it,
+// or passing the zero Filter, counts every row. At most one filter is accepted.
+func (repository Repository) Count(where ...Filter) (int64, error) {
+	if len(where) > 1 {
+		return 0, errors.New("Count accepts one filter")
+	}
+	var filter Filter
+	if len(where) == 1 {
+		filter = where[0]
+	}
+	table, err := quote(repository.Table.Name)
+	if err != nil {
+		return 0, err
+	}
+	params := []any{}
+	predicate, err := repository.filter(filter, &params, 0)
+	if err != nil {
+		return 0, err
+	}
+	sql := "select count(*)::text as count from " + table
+	if predicate != "" {
+		sql += " where " + predicate
+	}
+	rows, err := repository.Connection.Query(sql, params)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 {
+		return 0, errors.New("count did not return one row")
+	}
+	var result struct {
+		Count string `json:"count"`
+	}
+	if host.Decode(rows[0], &result) != nil {
+		return 0, errors.New("invalid ORM row count")
+	}
+	// Counts stay exact in every SDK language, so they are limited to 2^53-1.
+	count, err := strconv.ParseUint(result.Count, 10, 64)
+	if err != nil || count > host.MaxHandle {
+		return 0, errors.New("invalid ORM row count")
+	}
+	return int64(count), nil
 }
 
 // Update changes mutable columns on one primary-key-addressed row or returns not_found.

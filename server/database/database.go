@@ -14,6 +14,7 @@ import (
 type Connection struct {
 	rid        int64
 	lease      int64
+	shareLock  bool
 	ended      bool
 	authClosed *atomic.Bool
 	parent     *Connection
@@ -83,6 +84,12 @@ func (connection *Connection) Query(sql string, params []any) ([]json.RawMessage
 	return rows, nil
 }
 
+// SupportsShareLock reports whether this is an active transaction lease whose
+// PostgreSQL host advertised that it holds shared row locks until the lease ends.
+func (connection *Connection) SupportsShareLock() bool {
+	return connection.active() == nil && connection.lease != 0 && connection.shareLock
+}
+
 // Transaction runs the callback on the same lease and never retries a commit.
 func (connection *Connection) Transaction(run func(*Connection) error) (err error) {
 	if err := connection.active(); err != nil {
@@ -92,20 +99,43 @@ func (connection *Connection) Transaction(run func(*Connection) error) (err erro
 		return errors.New("nested transactions are unsupported")
 	}
 	frame, err := connection.call("db", struct {
-		RID int64  `json:"rid"`
-		Op  string `json:"op"`
-	}{connection.rid, "begin"})
+		RID                 int64  `json:"rid"`
+		Op                  string `json:"op"`
+		IncludeCapabilities bool   `json:"includeCapabilities"`
+	}{connection.rid, "begin", true})
 	if err != nil {
 		return err
 	}
-	var lease int64
-	if err := host.Envelope(frame, "lease", &lease); err != nil {
-		return err
+	var begun struct {
+		Lease             int64 `json:"lease"`
+		SupportsShareLock bool  `json:"supportsShareLock"`
 	}
+	if err := host.Envelope(frame, "lease", &begun.Lease); err != nil {
+		failure, failed := errors.AsType[*host.Error](err)
+		switch {
+		case failed && failure.Code == "invalid_host_call" && failure.Status == 0:
+			// Hosts that predate capability negotiation reject the opt-in field before
+			// beginning; retry once with the original frame and leave share locks unsupported.
+			frame, err = connection.call("db", struct {
+				RID int64  `json:"rid"`
+				Op  string `json:"op"`
+			}{connection.rid, "begin"})
+			if err != nil {
+				return err
+			}
+			if err := host.Envelope(frame, "lease", &begun.Lease); err != nil {
+				return connection.rejectBegun(frame, err)
+			}
+		case failed || host.Decode(frame, &begun) != nil:
+			// Opted-in PostgreSQL hosts may add supportsShareLock; any other shape is invalid.
+			return connection.rejectBegun(frame, err)
+		}
+	}
+	lease := begun.Lease
 	if lease < 1 || lease > host.MaxHandle {
 		return errors.New("invalid transaction lease")
 	}
-	transaction := &Connection{rid: connection.rid, lease: lease, parent: connection, call: connection.call}
+	transaction := &Connection{rid: connection.rid, lease: lease, shareLock: begun.SupportsShareLock, parent: connection, call: connection.call}
 	defer func() {
 		if !transaction.ended {
 			err = errors.Join(err, transaction.finish("rollback"))
@@ -115,6 +145,20 @@ func (connection *Connection) Transaction(run func(*Connection) error) (err erro
 		return err
 	}
 	return transaction.finish("commit")
+}
+
+// rejectBegun rolls back a transaction the host already opened before returning
+// a rejected begin reply, preserving the original validation error.
+func (connection *Connection) rejectBegun(frame []byte, cause error) error {
+	var held struct {
+		Lease int64 `json:"lease"`
+	}
+	if json.Unmarshal(frame, &held) != nil || held.Lease < 1 || held.Lease > host.MaxHandle {
+		return cause
+	}
+	transaction := &Connection{rid: connection.rid, lease: held.Lease, parent: connection, call: connection.call}
+	_ = transaction.finish("rollback")
+	return cause
 }
 
 func (connection *Connection) finish(operation string) error {

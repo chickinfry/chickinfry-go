@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -241,5 +242,153 @@ func TestORMDeleteReturnsDeletedRow(t *testing.T) {
 	row, err := repository.Delete(map[string]any{"tenant": "t", "id": int32(1)})
 	if err != nil || string(row) != string(want) {
 		t.Fatalf("deleted row = %s, %v", row, err)
+	}
+}
+
+func transactionRepositoryForTest(t *testing.T, begin string, query func(string, []any)) (orm.Repository, func(func(orm.Repository) error) error) {
+	t.Helper()
+	connection := database.NewTestConnection(func(_ string, input any) ([]byte, error) {
+		frame, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var request struct {
+			Op     string
+			SQL    string
+			Params []any
+		}
+		if err := json.Unmarshal(frame, &request); err != nil {
+			t.Fatal(err)
+		}
+		switch request.Op {
+		case "begin":
+			return []byte(begin), nil
+		case "query", "exec":
+			query(request.SQL, request.Params)
+			return []byte(`{"rows":[]}`), nil
+		}
+		return []byte(`{}`), nil
+	})
+	table := orm.Table{Name: "items", Primary: []string{"id"}, Columns: []orm.Column{{Name: "id", Kind: "integer", Primary: true}}}
+	run := func(work func(orm.Repository) error) error {
+		return connection.Transaction(func(tx *database.Connection) error {
+			return work(orm.Repository{Connection: tx, Table: table})
+		})
+	}
+	return orm.Repository{Connection: connection, Table: table}, run
+}
+
+func TestORMShareLockRequiresAdvertisingTransaction(t *testing.T) {
+	statements := []string{}
+	record := func(sql string, _ []any) { statements = append(statements, sql) }
+	key := map[string]any{"id": int32(1)}
+	limit := int32(2)
+	request, supported := transactionRepositoryForTest(t, `{"lease":3,"supportsShareLock":true}`, record)
+	if _, err := request.FindByID(key, orm.FindByIDOptions{Lock: orm.LockShare}); err == nil {
+		t.Fatal("share lock accepted outside a transaction")
+	}
+	if _, err := request.FindMany(orm.FindMany{Lock: orm.LockShare}); err == nil {
+		t.Fatal("list share lock accepted outside a transaction")
+	}
+	err := supported(func(tx orm.Repository) error {
+		if _, err := tx.FindByID(key, orm.FindByIDOptions{Lock: "update"}); err == nil {
+			t.Fatal("unsupported lock mode accepted")
+		}
+		if _, err := tx.FindByID(key, orm.FindByIDOptions{}, orm.FindByIDOptions{}); err == nil {
+			t.Fatal("ambiguous FindByID options accepted")
+		}
+		if _, err := tx.FindByID(key, orm.FindByIDOptions{Lock: orm.LockShare}); err != nil {
+			return err
+		}
+		if _, err := tx.FindMany(orm.FindMany{Limit: &limit, Lock: orm.LockShare}); err != nil {
+			return err
+		}
+		_, err := tx.FindByID(key)
+		return err
+	})
+	want := []string{
+		`select "id" from "items" where "id" = $1 for share`,
+		`select "id" from "items" limit $1 for share`,
+		`select "id" from "items" where "id" = $1`,
+	}
+	if err != nil || !reflect.DeepEqual(statements, want) {
+		t.Fatalf("statements=%q err=%v", statements, err)
+	}
+	statements = nil
+	_, unsupported := transactionRepositoryForTest(t, `{"lease":3}`, record)
+	err = unsupported(func(tx orm.Repository) error {
+		_, err := tx.FindByID(key, orm.FindByIDOptions{Lock: orm.LockShare})
+		return err
+	})
+	if err == nil || len(statements) != 0 {
+		t.Fatalf("share lock on an unadvertised host: %v %q", err, statements)
+	}
+}
+
+func TestORMCountUsesExactAggregate(t *testing.T) {
+	reply, statements := `{"count":"9007199254740991"}`, []string{}
+	repository := repositoryForTest(t, func(sql string, params []any) ([]json.RawMessage, error) {
+		statements = append(statements, sql)
+		if strings.Contains(sql, "where") && !reflect.DeepEqual(params, []any{"t"}) {
+			t.Fatalf("count params: %v", params)
+		}
+		return []json.RawMessage{json.RawMessage(reply)}, nil
+	})
+	if count, err := repository.Count(); err != nil || count != 9007199254740991 {
+		t.Fatalf("count = %d, %v", count, err)
+	}
+	reply = `{"count":"0"}`
+	if count, err := repository.Count(orm.Field[string]{Name: "tenant"}.Eq("t")); err != nil || count != 0 {
+		t.Fatalf("filtered count = %d, %v", count, err)
+	}
+	want := []string{`select count(*)::text as count from "items"`, `select count(*)::text as count from "items" where "tenant" = $1`}
+	if !reflect.DeepEqual(statements, want) {
+		t.Fatalf("statements = %q", statements)
+	}
+	for _, invalid := range []string{`{"count":"9007199254740992"}`, `{"count":"-1"}`, `{"count":"+1"}`, `{"count":5}`, `{"count":"1","extra":"1"}`} {
+		reply = invalid
+		if _, err := repository.Count(orm.Filter{}); err == nil {
+			t.Fatalf("invalid count accepted: %s", invalid)
+		}
+	}
+	if _, err := repository.Count(orm.Field[string]{Name: "missing"}.Eq("t")); err == nil || len(statements) != 7 {
+		t.Fatal("invalid count filter reached I/O")
+	}
+	if _, err := repository.Count(orm.Filter{}, orm.Filter{}); err == nil || len(statements) != 7 {
+		t.Fatal("ambiguous count filters reached I/O")
+	}
+}
+
+func TestORMInsertManyWritesOneValidatedStatement(t *testing.T) {
+	statements, parameters := []string{}, [][]any{}
+	repository := repositoryForTest(t, func(sql string, params []any) ([]json.RawMessage, error) {
+		statements, parameters = append(statements, sql), append(parameters, params)
+		return []json.RawMessage{}, nil
+	})
+	repository.Table.Columns[3].Nullable = true
+	if err := repository.InsertMany(nil); err != nil || len(statements) != 0 {
+		t.Fatal("empty bulk insert reached I/O")
+	}
+	err := repository.InsertMany([]map[string]any{
+		{"tenant": "t", "id": int32(1), "name": "a", "count": nil, "created_at": "2026-11-30T00:00:00.123456Z"},
+		{"tenant": "t", "id": int32(2), "name": "b"},
+	})
+	want := `insert into "items" ("tenant", "id", "name", "count", "created_at") values ($1, $2, $3, $4, $5), ($6, $7, $8, default, default)`
+	if err != nil || len(statements) != 1 || statements[0] != want ||
+		!reflect.DeepEqual(parameters[0], []any{"t", float64(1), "a", nil, "2026-11-30T00:00:00.123456Z", "t", float64(2), "b"}) {
+		t.Fatalf("bulk insert = %q %v %v", statements, parameters, err)
+	}
+	if err := repository.InsertMany([]map[string]any{{"tenant": "t", "id": int32(3), "name": "c"}, {"tenant": "t", "id": int32(4)}}); err == nil {
+		t.Fatal("invalid bulk row accepted")
+	}
+	row := map[string]any{"tenant": "t", "id": int32(1), "name": "n", "count": int32(1), "created_at": "2026-11-30T00:00:00Z"}
+	if err := repository.InsertMany(slices.Repeat([]map[string]any{row}, 65535/5+1)); err == nil {
+		t.Fatal("bulk insert over the parameter limit accepted")
+	}
+	if len(statements) != 1 {
+		t.Fatalf("rejected bulk insert reached I/O: %d", len(statements))
+	}
+	if err := repository.InsertMany(slices.Repeat([]map[string]any{row}, 65535/5)); err != nil || len(parameters[1]) != 65535 {
+		t.Fatalf("bulk insert at the parameter limit: %v", err)
 	}
 }
