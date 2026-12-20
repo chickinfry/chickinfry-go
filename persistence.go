@@ -23,7 +23,7 @@ type Persist struct {
 	Dir      string
 }
 
-// Options configures an HTTP transport. A zero Timeout uses 30 seconds.
+// Options configures an HTTP transport. A zero Timeout uses DefaultRequestTimeout.
 type Options struct {
 	Timeout time.Duration
 	Persist Persist
@@ -48,7 +48,7 @@ func NewHTTPWithOptions(origin string, options Options) (*HTTPTransport, error) 
 	}
 	timeout := options.Timeout
 	if timeout == 0 {
-		timeout = 30 * time.Second
+		timeout = DefaultRequestTimeout
 	}
 	transport, err := NewHTTPTransport(origin, WithTimeout(timeout))
 	if err != nil {

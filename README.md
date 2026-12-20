@@ -62,7 +62,7 @@ func main() {
 `NewHTTPTransport` returns an `HTTPTransport` and accepts HTTPS origins or an explicit IP loopback HTTP origin such as
 `http://127.0.0.1:8787`; other origins are rejected. `WithBearer` returns a copy
 of the transport that sends a bearer token, and `WithSession` attaches a
-`SessionStore` for automatic one-time refresh. Use `NewHTTPTransport(origin, WithTimeout(d))` to override the default 30-second request timeout; nonpositive durations are rejected.
+`SessionStore` for automatic one-time refresh. Use `NewHTTPTransport(origin, WithTimeout(d))` with a positive duration to override `DefaultRequestTimeout` (30 seconds).
 
 Use a shared `MemoryStore` to keep a session in memory:
 
@@ -117,7 +117,7 @@ Generated clients expose their typed operations through `CreateClient(transport)
 ## Device persistence
 
 `NewHTTPWithOptions(origin, Options{})` selects lazy device persistence and
-uses a 30-second timeout. `Options{Persist: Persist{Disabled: true}}` uses memory;
+uses `DefaultRequestTimeout` (30 seconds). `Options{Persist: Persist{Disabled: true}}` uses memory;
 `Options{Persist: Persist{Dir: directory}}` selects a private directory. Relative values are resolved once at construction
 against the current working directory; changing directories later does not move
 the store.

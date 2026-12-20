@@ -260,19 +260,22 @@ type HTTPTransportOption func(*httpTransportOptions)
 
 type httpTransportOptions struct{ timeout time.Duration }
 
+// DefaultRequestTimeout is the per-request timeout of a transport built without WithTimeout.
+const DefaultRequestTimeout = 30 * time.Second
+
 // WithTimeout sets a positive per-request timeout, validated by NewHTTPTransport.
 func WithTimeout(timeout time.Duration) HTTPTransportOption {
 	return func(options *httpTransportOptions) { options.timeout = timeout }
 }
 
 // NewHTTPTransport accepts only HTTPS or loopback HTTP origins and refuses redirects.
-// The per-request timeout defaults to 30 seconds.
+// The per-request timeout defaults to DefaultRequestTimeout.
 func NewHTTPTransport(origin string, options ...HTTPTransportOption) (*HTTPTransport, error) {
 	return newHTTP(origin, options, nil)
 }
 
 func newHTTP(origin string, options []HTTPTransportOption, observe func(*http.Transport) http.RoundTripper) (*HTTPTransport, error) {
-	config := httpTransportOptions{timeout: 30 * time.Second}
+	config := httpTransportOptions{timeout: DefaultRequestTimeout}
 	for _, option := range options {
 		if option == nil {
 			return nil, &ClientError{Code: CodeInvalidArgument, Message: "transport option is required"}

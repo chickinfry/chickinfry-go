@@ -686,6 +686,25 @@ func TestHTTPDoesNotClassifyProxyStatusReasonAsMalformed(t *testing.T) {
 	}
 }
 
+// DefaultRequestTimeout stays above the fixed copy of the generator time limit table's
+// database request budget (20s) plus cleanup grace (5s). Update these constants together with
+// that table.
+func TestDefaultRequestTimeoutEndsAfterTheServerBudget(t *testing.T) {
+	const serverRequestBudget = 20 * time.Second
+	const serverCleanupGrace = 5 * time.Second
+	if DefaultRequestTimeout <= serverRequestBudget+serverCleanupGrace {
+		t.Fatalf("default request timeout %s does not end after the server budget %s",
+			DefaultRequestTimeout, serverRequestBudget+serverCleanupGrace)
+	}
+	transport, err := NewHTTPTransport("https://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transport.client.Timeout != DefaultRequestTimeout {
+		t.Fatalf("transport timeout %s is not the default %s", transport.client.Timeout, DefaultRequestTimeout)
+	}
+}
+
 func TestHTTPAppliesConfiguredTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wire, peer := net.Pipe()
