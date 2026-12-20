@@ -11,7 +11,7 @@ import (
 
 const creatingHookFrame = `{"version":1,"hook":"userCreating","user":{"id":"fixture-user","email":"fixture@example.test","createdAt":"2026-11-20T00:00:00.123456Z"}}`
 
-func invokeAuthHook(frame string, rid, lease int64, create func(*database.Connection, AuthHookUser) error, created func(AuthHookUser) error) int32 {
+func invokeAuthHook(frame string, rid, lease int64, create func(*database.Connection, AuthUser) error, created func(AuthUser) error) int32 {
 	size := int32(len(frame))
 	Allocate(size)
 	copy(input, frame)
@@ -29,16 +29,16 @@ func TestAuthHookDispatchDoesNotReachBusinessHandler(t *testing.T) {
 		}, nil
 	})
 
-	want := AuthHookUser{ID: "fixture-user", Email: "fixture@example.test", CreatedAt: "2026-11-20T00:00:00.123456Z"}
+	want := AuthUser{ID: "fixture-user", Email: "fixture@example.test", CreatedAt: "2026-11-20T00:00:00.123456Z"}
 	var creatingCalls, createdCalls int
-	create := func(db *database.Connection, user AuthHookUser) error {
+	create := func(db *database.Connection, user AuthUser) error {
 		creatingCalls++
 		if db == nil || user != want {
 			t.Fatal("creating hook did not receive the expected user and transaction")
 		}
 		return nil
 	}
-	created := func(user AuthHookUser) error {
+	created := func(user AuthUser) error {
 		createdCalls++
 		if user != want {
 			t.Fatal("created hook did not receive the expected user")
@@ -63,11 +63,11 @@ func TestAuthHookDispatchDoesNotReachBusinessHandler(t *testing.T) {
 func TestAuthHookRejectsInvalidHostInvocation(t *testing.T) {
 	resetRuntime(t)
 	Register(func(Request) (any, error) { return nil, nil })
-	create := func(*database.Connection, AuthHookUser) error {
+	create := func(*database.Connection, AuthUser) error {
 		t.Fatal("invalid frame reached the creating hook")
 		return nil
 	}
-	created := func(AuthHookUser) error {
+	created := func(AuthUser) error {
 		t.Fatal("invalid frame reached the created hook")
 		return nil
 	}
@@ -96,10 +96,10 @@ func TestAuthHookRejectsInvalidHostInvocation(t *testing.T) {
 func TestAuthHookSanitizesCallbackFailures(t *testing.T) {
 	resetRuntime(t)
 	Register(func(Request) (any, error) { return nil, nil })
-	create := func(*database.Connection, AuthHookUser) error {
+	create := func(*database.Connection, AuthUser) error {
 		return errors.New("private business details")
 	}
-	created := func(AuthHookUser) error {
+	created := func(AuthUser) error {
 		panic("private effect details")
 	}
 	status := invokeAuthHook(creatingHookFrame, 41, 93, create, created)
@@ -114,7 +114,7 @@ func TestAuthHookStopsOnStartupFailure(t *testing.T) {
 	RegisterStartup(func() (Handler, error) {
 		return nil, errors.New("private startup details")
 	})
-	create := func(*database.Connection, AuthHookUser) error {
+	create := func(*database.Connection, AuthUser) error {
 		t.Fatal("failed startup reached the hook")
 		return nil
 	}

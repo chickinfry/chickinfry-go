@@ -9,12 +9,12 @@ import (
 	"github.com/chickinfry/chickinfry-go/server/internal/authhook"
 )
 
-// AuthHookUser carries the public user fields copied into a hosted signup hook.
-type AuthHookUser struct{ ID, Email, CreatedAt string }
+// AuthUser contains the public user fields copied into a hosted signup hook.
+type AuthUser struct{ ID, Email, CreatedAt string }
 
 // HandleAuthHook dispatches the generated host entry's callback using the
 // existing reactor input and output buffers. The host owns the transaction.
-func HandleAuthHook(size int32, rid, lease int64, creating func(*database.Connection, AuthHookUser) error, created func(AuthHookUser) error) (status int32) {
+func HandleAuthHook(size int32, rid, lease int64, creating func(*database.Connection, AuthUser) error, created func(AuthUser) error) (status int32) {
 	code := "operation_failed"
 	defer func() {
 		input = nil
@@ -52,21 +52,21 @@ func HandleAuthHook(size int32, rid, lease int64, creating func(*database.Connec
 	return 200
 }
 
-func decodeAuthHook(raw []byte) (string, AuthHookUser, bool) {
+func decodeAuthHook(raw []byte) (string, AuthUser, bool) {
 	var frame, fields map[string]json.RawMessage
 	if !errorwire.ValidUnicodeJSON(raw) || host.Decode(raw, &frame) != nil || len(frame) != 3 || string(frame["version"]) != "1" {
-		return "", AuthHookUser{}, false
+		return "", AuthUser{}, false
 	}
 	var hook string
 	if json.Unmarshal(frame["hook"], &hook) != nil || (hook != "userCreating" && hook != "userCreated") {
-		return "", AuthHookUser{}, false
+		return "", AuthUser{}, false
 	}
-	var user AuthHookUser
+	var user AuthUser
 	if json.Unmarshal(frame["user"], &fields) != nil || len(fields) != 3 ||
 		json.Unmarshal(fields["id"], &user.ID) != nil || user.ID == "" ||
 		json.Unmarshal(fields["email"], &user.Email) != nil || user.Email == "" ||
 		json.Unmarshal(fields["createdAt"], &user.CreatedAt) != nil || user.CreatedAt == "" {
-		return "", AuthHookUser{}, false
+		return "", AuthUser{}, false
 	}
 	return hook, user, true
 }
