@@ -82,6 +82,38 @@ func TestORMUpsertUsesCompleteConflictKeyAndOnlySuppliedMutableValues(t *testing
 	}
 }
 
+func TestORMFindManyRendersKeysetPageAsRowComparison(t *testing.T) {
+	limit := int32(25)
+	tenant, name, count := orm.Field[string]{Name: "tenant"}, orm.Field[string]{Name: "name"}, orm.Field[int32]{Name: "count"}
+	for _, test := range []struct {
+		name   string
+		where  orm.Filter
+		want   string
+		params []any
+	}{
+		{"two columns", orm.Or(count.Gt(7), orm.And(count.Eq(7), name.Gt("m"))),
+			`where ("count", "name") > ($1, $2) order by "count" desc, "name" desc limit $3`, []any{float64(7), "m", float64(25)}},
+		{"three columns", orm.Or(tenant.Gt("t"), orm.And(tenant.Eq("t"), orm.Or(count.Gt(7), orm.And(count.Eq(7), name.Gt("m"))))),
+			`where ("tenant", "count", "name") > ($1, $2, $3) order by "count" desc, "name" desc limit $4`, []any{"t", float64(7), "m", float64(25)}},
+		{"mixed direction stays", orm.Or(count.Gt(7), orm.And(count.Eq(7), name.Lt("m"))),
+			`where ("count" > $1 or ("count" = $2 and "name" < $3)) order by "count" desc, "name" desc limit $4`, []any{float64(7), float64(7), "m", float64(25)}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repository := repositoryForTest(t, func(sql string, params []any) ([]json.RawMessage, error) {
+				if !strings.HasSuffix(sql, test.want) || !reflect.DeepEqual(params, test.params) {
+					t.Fatalf("find many: %s %v", sql, params)
+				}
+				return []json.RawMessage{json.RawMessage(`{"tenant":"t","id":1,"name":"n","count":1}`)}, nil
+			})
+			rows, err := repository.FindMany(orm.FindMany{Where: test.where,
+				OrderBy: []orm.Order{count.Desc(), name.Desc()}, Limit: &limit})
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("find result: %v %v", rows, err)
+			}
+		})
+	}
+}
+
 func TestORMFindManyOrdersFilteredRowsWithBoundPagination(t *testing.T) {
 	repository := repositoryForTest(t, func(sql string, params []any) ([]json.RawMessage, error) {
 		if !strings.Contains(sql, `where ("count" in ($1, $2) and "name" <> $3) order by "count" desc, "id" asc limit $4 offset $5`) || !reflect.DeepEqual(params, []any{float64(1), float64(2), "excluded", float64(3), float64(4)}) {

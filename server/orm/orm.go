@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -426,7 +427,121 @@ func (repository Repository) FindByID(key map[string]any, options ...FindByIDOpt
 	return rows[0], nil
 }
 
+// keyset recognizes the page predicate
+// or(c1 > v1, and(c1 = v1, c2 > v2), ...) and renders it as the row comparison
+// (c1, c2, ...) > (v1, v2, ...). Every equal pair must repeat the same column
+// and value, and every comparison must point the same way, with >= or <=
+// allowed only on the last column. Anything else reports false and stays as is.
+func (repository Repository) keyset(filter Filter, params *[]any) (string, bool, error) {
+	// terms holds, for every alternative of the disjunction, its comparisons in column order.
+	terms := [][]Filter{}
+	var split func(Filter, []Filter)
+	split = func(node Filter, pairs []Filter) {
+		switch node.operator {
+		case "or":
+			for _, child := range node.children {
+				split(child, pairs)
+			}
+		case "and":
+			// A nested page follows the equal pairs it depends on.
+			for len(node.children) > 0 && node.children[0].operator != "or" && node.children[0].operator != "and" {
+				pairs = append(pairs, node.children[0])
+				node.children = node.children[1:]
+			}
+			if len(node.children) == 1 {
+				split(node.children[0], pairs)
+				return
+			}
+			terms = append(terms, append(append([]Filter{}, pairs...), node.children...))
+		default:
+			terms = append(terms, append(append([]Filter{}, pairs...), node))
+		}
+	}
+	split(filter, nil)
+	if len(terms) < 2 {
+		return "", false, nil
+	}
+	byLength := map[int][]Filter{}
+	for _, leaves := range terms {
+		for _, leaf := range leaves {
+			if !slices.Contains([]string{"=", ">", ">=", "<", "<="}, leaf.operator) || leaf.value == nil {
+				return "", false, nil
+			}
+		}
+		if _, seen := byLength[len(leaves)]; seen {
+			return "", false, nil
+		}
+		byLength[len(leaves)] = leaves
+	}
+	count := len(terms)
+	for length := 1; length <= count; length++ {
+		if _, ok := byLength[length]; !ok {
+			return "", false, nil
+		}
+	}
+	direction := ""
+	operator := ""
+	for length := 1; length <= count; length++ {
+		leaves := byLength[length]
+		for _, equal := range leaves[:length-1] {
+			if equal.operator != "=" {
+				return "", false, nil
+			}
+		}
+		last := leaves[length-1]
+		way := last.operator
+		if way == ">=" || way == "<=" {
+			if length != count {
+				return "", false, nil
+			}
+			way = way[:1]
+		}
+		if direction == "" {
+			direction = way
+		} else if direction != way {
+			return "", false, nil
+		}
+		if length == count {
+			operator = last.operator
+		}
+	}
+	columns := []string{}
+	values := []any{}
+	for position := 0; position < count; position++ {
+		last := byLength[position+1][position]
+		for length := position + 2; length <= count; length++ {
+			pair := byLength[length][position]
+			if pair.column != last.column || !reflect.DeepEqual(pair.value, last.value) {
+				return "", false, nil
+			}
+		}
+		column, err := repository.column(last.column)
+		if err != nil {
+			return "", false, err
+		}
+		if err := validate(column, last.value); err != nil {
+			return "", false, err
+		}
+		name, err := quote(last.column)
+		if err != nil {
+			return "", false, err
+		}
+		columns = append(columns, name)
+		values = append(values, last.value)
+	}
+	*params = append(*params, values...)
+	placeholders := []string{}
+	for index := range columns {
+		placeholders = append(placeholders, fmt.Sprintf("$%d", len(*params)-count+index+1))
+	}
+	return "(" + strings.Join(columns, ", ") + ") " + operator + " (" + strings.Join(placeholders, ", ") + ")", true, nil
+}
+
 func (repository Repository) filter(filter Filter, params *[]any, depth int) (string, error) {
+	return repository.render(filter, params, depth, true)
+}
+
+func (repository Repository) render(filter Filter, params *[]any, depth int, rewrite bool) (string, error) {
 	if depth > 64 {
 		return "", errors.New("ORM filter too deep")
 	}
@@ -437,9 +552,14 @@ func (repository Repository) filter(filter Filter, params *[]any, depth int) (st
 		if len(filter.children) == 0 || filter.operator == "not" && len(filter.children) != 1 {
 			return "", errors.New("invalid ORM filter")
 		}
+		if rewrite && filter.operator == "or" {
+			if sql, ok, err := repository.keyset(filter, params); err != nil || ok {
+				return sql, err
+			}
+		}
 		parts := []string{}
 		for _, child := range filter.children {
-			part, err := repository.filter(child, params, depth+1)
+			part, err := repository.render(child, params, depth+1, rewrite)
 			if err != nil || part == "" {
 				return "", errors.New("invalid ORM filter")
 			}
