@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,23 +171,22 @@ func startSession(t *testing.T, container string) *pgSession {
 	return session
 }
 
-// run sends one statement and returns its output lines. A failed statement ends
-// psql, which the next read reports.
-func (session *pgSession) run(t *testing.T, statement string) []string {
-	t.Helper()
+// runErr sends one statement and returns its output lines or an error without
+// calling testing.T methods, so concurrent workers can report safely.
+func (session *pgSession) runErr(statement string) ([]string, error) {
 	const marker = "__CHIK_END__"
 	if _, err := io.WriteString(session.input, statement+";\n\\echo "+marker+"\n"); err != nil {
-		t.Fatalf("psql input closed: %v %s", err, session.failure.String())
+		return nil, fmt.Errorf("psql input closed: %w %s", err, session.failure.String())
 	}
 	lines := []string{}
 	for {
 		line, err := session.output.ReadString('\n')
 		if err != nil {
-			t.Fatalf("psql stopped on %s: %v %s", statement, err, session.failure.String())
+			return nil, fmt.Errorf("psql stopped on %s: %w %s", statement, err, session.failure.String())
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == marker {
-			return lines
+			return lines, nil
 		}
 		if line != "" {
 			lines = append(lines, line)
@@ -194,19 +194,27 @@ func (session *pgSession) run(t *testing.T, statement string) []string {
 	}
 }
 
+// run sends one statement and returns its output lines. A failed statement ends
+// psql, which the next read reports.
+func (session *pgSession) run(t *testing.T, statement string) []string {
+	t.Helper()
+	lines, err := session.runErr(statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lines
+}
+
 var placeholder = regexp.MustCompile(`\$[0-9]+`)
 
-// literalSQL binds parameters the way a driver would, as quoted literals with
-// doubled quotes. PostgreSQL keeps standard_conforming_strings on, so a backslash
-// stays an ordinary character inside a literal.
-func literalSQL(t *testing.T, sql string, params []any) string {
-	t.Helper()
+// literalSQLErr binds parameters as quoted literals without calling testing.T methods.
+func literalSQLErr(sql string, params []any) (string, error) {
 	var bound strings.Builder
 	last := 0
 	for _, match := range placeholder.FindAllStringIndex(sql, -1) {
 		index, err := strconv.Atoi(sql[match[0]+1 : match[1]])
 		if err != nil || index < 1 || index > len(params) {
-			t.Fatalf("statement %s has no value for %s", sql, sql[match[0]:match[1]])
+			return "", fmt.Errorf("statement %s has no value for %s", sql, sql[match[0]:match[1]])
 		}
 		var literal string
 		switch value := params[index-1].(type) {
@@ -220,14 +228,26 @@ func literalSQL(t *testing.T, sql string, params []any) string {
 			// The host frame carries numbers as JSON, which brings integers back as float64.
 			literal = strconv.FormatInt(int64(value), 10)
 		default:
-			t.Fatalf("unsupported test parameter %T", value)
+			return "", fmt.Errorf("unsupported test parameter %T", value)
 		}
 		bound.WriteString(sql[last:match[0]])
 		bound.WriteString(literal)
 		last = match[1]
 	}
 	bound.WriteString(sql[last:])
-	return bound.String()
+	return bound.String(), nil
+}
+
+// literalSQL binds parameters the way a driver would, as quoted literals with
+// doubled quotes. PostgreSQL keeps standard_conforming_strings on, so a backslash
+// stays an ordinary character inside a literal.
+func literalSQL(t *testing.T, sql string, params []any) string {
+	t.Helper()
+	bound, err := literalSQLErr(sql, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bound
 }
 
 // query returns the rows a statement selects, or its count, as the host frame does.
@@ -246,7 +266,11 @@ func (session *pgSession) query(t *testing.T, sql string, params []any) []json.R
 		}
 		return []json.RawMessage{json.RawMessage(`{"count":"` + lines[0] + `"}`)}
 	}
-	lines := session.run(t, "select coalesce(jsonb_agg(t), '[]'::jsonb) from ("+bound+") t")
+	statement := "select coalesce(jsonb_agg(t), '[]'::jsonb) from (" + bound + ") t"
+	if strings.HasPrefix(bound, "update ") {
+		statement = "with changed as (" + bound + ") select coalesce(jsonb_agg(t), '[]'::jsonb) from changed t"
+	}
+	lines := session.run(t, statement)
 	if len(lines) != 1 {
 		t.Fatalf("statement returned %q: %s", lines, bound)
 	}
@@ -348,6 +372,9 @@ func idsOf(t *testing.T, rows []json.RawMessage) []string {
 
 func TestORMFindFirstTextSearchAndManyChangesOnPostgreSQL(t *testing.T) {
 	if output, err := exec.Command("docker", "info").CombinedOutput(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("docker is not available in CI: %v %s", err, output)
+		}
 		t.Skipf("docker is not available: %v %s", err, output)
 	}
 	container := fmt.Sprintf("chik-909-orm-go-%d", os.Getpid())
@@ -754,4 +781,184 @@ create table members (id uuid primary key, organization_id uuid not null referen
 		t.Fatalf("a rolled back delete removed rows: %d %v %v", count, failure, nicknames())
 	}
 	t.Log("updateMany and deleteMany: counts, one statement each, transactions and refused input match")
+
+	// 4. IncrementIf without a patch, including concurrent updates across separate connections.
+	seed()
+	orgKey := map[string]any{"id": organizationRows[0].ID}
+	readOrg := func() organization {
+		t.Helper()
+		row, err := organizations.FindByID(orgKey)
+		if err != nil || row == nil {
+			t.Fatalf("FindByID = %s, %v", row, err)
+		}
+		return decodeRows[organization](t, []json.RawMessage{row}, organizationsTable)[0]
+	}
+
+	// Empty and nil patches increment only and preserve other columns.
+	for _, patch := range []map[string]any{nil, {}} {
+		beforeRow := readOrg()
+		start = before()
+		updated, err := organizations.IncrementIf(orgKey, weight.Lt(10), map[string]int32{"weight": 1}, patch)
+		if err != nil || updated == nil || sent(start) != 1 {
+			t.Fatalf("IncrementIf(patch=%v) = %s, %v, %d statements", patch, updated, err, sent(start))
+		}
+		if session.last != `update "organizations" set "weight" = "weight" + $1 where "id" = $2 and ("weight" < $3) returning "id", "name", "note", "weight"` {
+			t.Fatalf("IncrementIf statement: %s", session.last)
+		}
+		got := decodeRows[organization](t, []json.RawMessage{updated}, organizationsTable)[0]
+		if got.Weight != beforeRow.Weight+1 || got.Name != beforeRow.Name || got.Note != nil {
+			t.Fatalf("IncrementIf(patch=%v) row = %+v; before = %+v", patch, got, beforeRow)
+		}
+	}
+
+	// Non-empty patch increments and sets disjoint columns together.
+	updated, err := organizations.IncrementIf(orgKey, weight.Lt(10), map[string]int32{"weight": 2}, map[string]any{"name": "Acme Updated"})
+	if err != nil || updated == nil {
+		t.Fatalf("IncrementIf with patch = %s, %v", updated, err)
+	}
+	got := decodeRows[organization](t, []json.RawMessage{updated}, organizationsTable)[0]
+	if got.Weight != 7 || got.Name != "Acme Updated" {
+		t.Fatalf("IncrementIf with patch row = %+v", got)
+	}
+
+	// Unmatched condition returns nil and leaves the row unchanged for every patch form.
+	for _, patch := range []map[string]any{nil, {}, {"name": "Should Not Change"}} {
+		row, err := organizations.IncrementIf(orgKey, weight.Lt(7), map[string]int32{"weight": 1}, patch)
+		if err != nil || row != nil {
+			t.Fatalf("unmatched IncrementIf(patch=%v) = %s, %v; want nil, nil", patch, row, err)
+		}
+	}
+	if after := readOrg(); after.Weight != 7 || after.Name != "Acme Updated" {
+		t.Fatalf("unmatched IncrementIf modified row: %+v", after)
+	}
+
+	// Rejected inputs send no SQL.
+	start = before()
+	for _, bad := range []struct {
+		label string
+		run   func() error
+	}{
+		{"nil amounts", func() error { _, err := organizations.IncrementIf(orgKey, weight.Lt(10), nil, nil); return err }},
+		{"empty amounts", func() error {
+			_, err := organizations.IncrementIf(orgKey, weight.Lt(10), map[string]int32{}, map[string]any{})
+			return err
+		}},
+		{"overlap", func() error {
+			_, err := organizations.IncrementIf(orgKey, weight.Lt(10), map[string]int32{"weight": 1}, map[string]any{"weight": int32(9)})
+			return err
+		}},
+		{"empty condition", func() error {
+			_, err := organizations.IncrementIf(orgKey, orm.Filter{}, map[string]int32{"weight": 1}, nil)
+			return err
+		}},
+		{"unknown patch column", func() error {
+			_, err := organizations.IncrementIf(orgKey, weight.Lt(10), map[string]int32{"weight": 1}, map[string]any{"missing": "x"})
+			return err
+		}},
+		{"primary key patch column", func() error {
+			_, err := organizations.IncrementIf(orgKey, weight.Lt(10), map[string]int32{"weight": 1}, map[string]any{"id": organizationRows[1].ID})
+			return err
+		}},
+		{"Update nil patch", func() error { _, err := organizations.Update(orgKey, nil); return err }},
+		{"Update empty patch", func() error { _, err := organizations.Update(orgKey, map[string]any{}); return err }},
+		{"UpdateIf nil patch", func() error { _, err := organizations.UpdateIf(orgKey, weight.Lt(10), nil); return err }},
+		{"UpdateIf empty patch", func() error { _, err := organizations.UpdateIf(orgKey, weight.Lt(10), map[string]any{}); return err }},
+	} {
+		mustFail(bad.label, bad.run())
+	}
+	if sent(start) != 0 {
+		t.Fatalf("rejected IncrementIf/Update calls reached PostgreSQL: %d", sent(start))
+	}
+
+	// 20 concurrent calls on separate connections must never exceed limit 5.
+	seed()
+	if _, err := organizations.Update(orgKey, map[string]any{"weight": int32(0)}); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 20
+	const limit int32 = 5
+	sessions := make([]*pgSession, workers)
+	for i := range sessions {
+		sessions[i] = startSession(t, container)
+	}
+	type workerResult struct {
+		row json.RawMessage
+		err error
+	}
+	results := make([]workerResult, workers)
+	ready := make(chan struct{})
+	var wait sync.WaitGroup
+	wait.Add(workers)
+	for i := range workers {
+		s := sessions[i]
+		var patch map[string]any
+		if i%2 == 1 {
+			patch = map[string]any{}
+		}
+		conn := database.NewTestConnection(func(_ string, input any) ([]byte, error) {
+			frame, err := json.Marshal(input)
+			if err != nil {
+				return nil, err
+			}
+			var request struct {
+				SQL    string
+				Params []any
+			}
+			if err := json.Unmarshal(frame, &request); err != nil {
+				return nil, err
+			}
+			bound, err := literalSQLErr(request.SQL, request.Params)
+			if err != nil {
+				return nil, err
+			}
+			lines, err := s.runErr("with changed as (" + bound + ") select coalesce(jsonb_agg(t), '[]'::jsonb) from changed t")
+			if err != nil {
+				return nil, err
+			}
+			if len(lines) != 1 {
+				return nil, fmt.Errorf("statement returned %q", lines)
+			}
+			var rows []json.RawMessage
+			if err := json.Unmarshal([]byte(lines[0]), &rows); err != nil || rows == nil {
+				return nil, fmt.Errorf("rows are not JSON: %q %v", lines[0], err)
+			}
+			return json.Marshal(struct {
+				Rows []json.RawMessage `json:"rows"`
+			}{rows})
+		})
+		repo := orm.Repository{Connection: conn, Table: organizationsTable}
+		go func(index int) {
+			defer wait.Done()
+			<-ready
+			row, err := repo.IncrementIf(orgKey, weight.Lt(limit), map[string]int32{"weight": 1}, patch)
+			results[index] = workerResult{row: row, err: err}
+		}(i)
+	}
+	close(ready)
+	wait.Wait()
+
+	var weights []int32
+	missed := 0
+	for i, result := range results {
+		if result.err != nil {
+			t.Fatalf("worker %d failed: %v", i, result.err)
+		}
+		if result.row == nil {
+			missed++
+			continue
+		}
+		row, err := orm.DecodeRow[organization](result.row, organizationsTable)
+		if err != nil {
+			t.Fatalf("worker %d decode failed: %v", i, err)
+		}
+		weights = append(weights, row.Weight)
+	}
+	slices.Sort(weights)
+	if !slices.Equal(weights, []int32{1, 2, 3, 4, 5}) || missed != workers-int(limit) {
+		t.Fatalf("concurrent IncrementIf weights=%v missed=%d; want [1 2 3 4 5], %d", weights, missed, workers-int(limit))
+	}
+	if final := readOrg(); final.Weight != limit || final.Name != organizationRows[0].Name || final.Note != nil {
+		t.Fatalf("final row after concurrent IncrementIf = %+v; want weight %d and name %q", final, limit, organizationRows[0].Name)
+	}
+	t.Logf("incrementIf: empty/nil patch, unmatched, rejected inputs and %d concurrent connections (limit %d) match PostgreSQL", workers, limit)
 }

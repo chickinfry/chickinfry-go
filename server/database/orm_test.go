@@ -164,7 +164,8 @@ func TestORMIncrementCombinesAtomicAdditionAndConditionalPatch(t *testing.T) {
 		patch     map[string]any
 	}{
 		{orm.Filter{}, map[string]any{"name": "n"}},
-		{orm.Field[int32]{Name: "count"}.Lt(5), nil},
+		{orm.Filter{}, nil},
+		{orm.Filter{}, map[string]any{}},
 		{orm.Field[int32]{Name: "count"}.Lt(5), map[string]any{"count": int32(2)}},
 	} {
 		if _, err := repository.IncrementIf(key, test.condition, map[string]int32{"count": 1}, test.patch); err == nil {
@@ -173,6 +174,84 @@ func TestORMIncrementCombinesAtomicAdditionAndConditionalPatch(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("invalid increment reached I/O: %d", calls)
+	}
+}
+
+func TestORMIncrementIfWithoutPatch(t *testing.T) {
+	want := json.RawMessage(`{"count":2}`)
+	var statements []string
+	var paramsList [][]any
+	var reply []json.RawMessage
+	var hostErr error
+	repository := repositoryForTest(t, func(sql string, params []any) ([]json.RawMessage, error) {
+		statements = append(statements, sql)
+		paramsList = append(paramsList, params)
+		return reply, hostErr
+	})
+	key := map[string]any{"tenant": "t", "id": int32(1)}
+	condition := orm.Field[int32]{Name: "count"}.Lt(5)
+	amounts := map[string]int32{"count": 1}
+
+	reply = []json.RawMessage{want}
+	for _, patch := range []map[string]any{nil, {}} {
+		row, err := repository.IncrementIf(key, condition, amounts, patch)
+		if err != nil || string(row) != string(want) {
+			t.Fatalf("IncrementIf(patch=%v) = %s, %v; want %s", patch, row, err, want)
+		}
+	}
+	wantSQL := `update "items" set "count" = "count" + $1 where "tenant" = $2 and "id" = $3 and ("count" < $4) returning "tenant", "id", "name", "count", "created_at"::text as "created_at"`
+	wantParams := []any{float64(1), "t", float64(1), float64(5)}
+	if len(statements) != 2 || statements[0] != wantSQL || statements[1] != wantSQL || !reflect.DeepEqual(paramsList[0], wantParams) || !reflect.DeepEqual(paramsList[1], wantParams) {
+		t.Fatalf("statements = %q params = %v; want %q %v", statements, paramsList, wantSQL, wantParams)
+	}
+
+	reply = []json.RawMessage{}
+	for _, patch := range []map[string]any{nil, {}} {
+		row, err := repository.IncrementIf(key, condition, amounts, patch)
+		if row != nil || err != nil {
+			t.Fatalf("unmatched IncrementIf(patch=%v) = %s, %v; want nil, nil", patch, row, err)
+		}
+	}
+	hostErr = &host.Error{Code: "40001"}
+	if row, err := repository.IncrementIf(key, condition, amounts, nil); row != nil || !errors.Is(err, hostErr) {
+		t.Fatalf("host error lost: %s, %v", row, err)
+	}
+	hostErr = nil
+
+	sentBefore := len(statements)
+	for _, test := range []struct {
+		name    string
+		amounts map[string]int32
+		patch   map[string]any
+		wantErr string
+	}{
+		{"nil amounts nil patch", nil, nil, "increment requires amounts"},
+		{"empty amounts empty patch", map[string]int32{}, map[string]any{}, "increment requires amounts"},
+		{"empty amounts with patch", map[string]int32{}, map[string]any{"name": "n"}, "increment requires amounts"},
+		{"zero amount nil patch", map[string]int32{"count": 0}, nil, "increments require mutable integer columns and nonzero amounts"},
+		{"primary key amount nil patch", map[string]int32{"id": 1}, nil, "increments require mutable integer columns and nonzero amounts"},
+		{"string amount nil patch", map[string]int32{"name": 1}, nil, "increments require mutable integer columns and nonzero amounts"},
+		{"unknown amount nil patch", map[string]int32{"missing": 1}, nil, "unknown ORM column"},
+		{"overlap", map[string]int32{"count": 1}, map[string]any{"count": int32(2)}, "column cannot be incremented and set together"},
+		{"unknown patch column", amounts, map[string]any{"missing": "x"}, "unknown ORM column"},
+		{"primary key patch column", amounts, map[string]any{"id": int32(2)}, "primary key is immutable"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := repository.IncrementIf(key, condition, test.amounts, test.patch); err == nil || err.Error() != test.wantErr {
+				t.Fatalf("IncrementIf(%s) err = %v; want %q", test.name, err, test.wantErr)
+			}
+		})
+	}
+	for _, patch := range []map[string]any{nil, {}} {
+		if _, err := repository.Update(key, patch); err == nil {
+			t.Fatalf("Update(patch=%v) accepted", patch)
+		}
+		if _, err := repository.UpdateIf(key, condition, patch); err == nil {
+			t.Fatalf("UpdateIf(patch=%v) accepted", patch)
+		}
+	}
+	if len(statements) != sentBefore {
+		t.Fatalf("rejected calls reached I/O: %d", len(statements)-sentBefore)
 	}
 }
 

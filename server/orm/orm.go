@@ -1009,11 +1009,15 @@ func (repository Repository) Increment(key map[string]any, amounts map[string]in
 	return repository.update(key, Filter{}, nil, amounts, false)
 }
 
-// IncrementIf atomically increments and patches disjoint columns, returning nil
-// when the addressed row does not match the condition. Both maps must be nonempty.
+// IncrementIf atomically adds nonzero amounts to mutable integer columns and
+// optionally patches disjoint columns, returning nil when the addressed row
+// does not match the condition. Amounts must be nonempty; patch may be nil or
+// empty to only increment. Example:
+//
+//	ctx.DB.Organizations.IncrementIf(key, columns.Weight.Lt(5), OrganizationsIncrement{Weight: orm.Optional[int32]{Set: true, Value: 1}}, OrganizationsUpdate{})
 func (repository Repository) IncrementIf(key map[string]any, condition Filter, amounts map[string]int32, patch map[string]any) (json.RawMessage, error) {
-	if len(amounts) == 0 || len(patch) == 0 {
-		return nil, errors.New("conditional increment requires amounts and a patch")
+	if len(amounts) == 0 {
+		return nil, errors.New("increment requires amounts")
 	}
 	return repository.update(key, condition, patch, amounts, true)
 }

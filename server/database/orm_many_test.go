@@ -193,6 +193,16 @@ func TestORMParameterLimitAcrossStatements(t *testing.T) {
 			return err
 		},
 	)
+	check("IncrementIf without patch",
+		func() error {
+			_, err := repository.IncrementIf(pk, id.IsIn(ids(orm.MaxParameters-3)), map[string]int32{"count": 1}, nil)
+			return err
+		},
+		func() error {
+			_, err := repository.IncrementIf(pk, id.IsIn(ids(orm.MaxParameters-2)), map[string]int32{"count": 1}, nil)
+			return err
+		},
+	)
 	if err := orm.CheckParameterLimit(make([]any, orm.MaxParameters)); err != nil {
 		t.Fatalf("CheckParameterLimit at limit: %v", err)
 	}
