@@ -376,8 +376,8 @@ create table members (id uuid primary key, organization_id uuid not null referen
 	connection, statements := pgConnection(t, session)
 	organizations := orm.Repository{Connection: connection, Table: organizationsTable}
 	members := orm.Repository{Connection: connection, Table: membersTable}
-	id, name, note, weight := orm.Field[string]{Name: "id"}, orm.Field[string]{Name: "name"}, orm.Field[string]{Name: "note"}, orm.Field[int32]{Name: "weight"}
-	email, nickname := orm.Field[string]{Name: "email"}, orm.Field[string]{Name: "nickname"}
+	id, name, note, weight := orm.Field[string]{Name: "id"}, orm.TextField{Field: orm.Field[string]{Name: "name"}}, orm.TextField{Field: orm.Field[string]{Name: "note"}}, orm.Field[int32]{Name: "weight"}
+	email, nickname := orm.TextField{Field: orm.Field[string]{Name: "email"}}, orm.TextField{Field: orm.Field[string]{Name: "nickname"}}
 	before := func() int { return *statements }
 	sent := func(start int) int { return *statements - start }
 	mustFail := func(label string, err error) {
@@ -430,9 +430,9 @@ create table members (id uuid primary key, organization_id uuid not null referen
 	// 1. Text search against PostgreSQL.
 	search := func(label, column, operator, value string, expected []int, descending bool) {
 		t.Helper()
-		repository, field := organizations, orm.Field[string]{Name: column}
+		repository, field := organizations, orm.TextField{Field: orm.Field[string]{Name: column}}
 		if column == "email" || column == "nickname" {
-			repository, field = members, orm.Field[string]{Name: column}
+			repository, field = members, orm.TextField{Field: orm.Field[string]{Name: column}}
 		}
 		var filter orm.Filter
 		switch operator {
@@ -614,7 +614,7 @@ create table members (id uuid primary key, organization_id uuid not null referen
 	start = before()
 	_, err = organizations.FindFirst(orm.FindFirst{Lock: orm.LockShare})
 	mustFail("a shared lock outside a transaction", err)
-	_, err = members.FindFirst(orm.FindFirst{Where: id.Contains("aaaa")})
+	_, err = members.FindFirst(orm.FindFirst{Where: orm.TextField{Field: id}.Contains("aaaa")})
 	mustFail("text search on an id column", err)
 	_, err = members.FindFirst(orm.FindFirst{Where: email.Contains("a\x00b")})
 	mustFail("a NUL in the search text", err)
@@ -639,7 +639,7 @@ create table members (id uuid primary key, organization_id uuid not null referen
 		_, err := members.UpdateMany(email.Contains("lee"), patch)
 		mustFail("an invalid patch", err)
 	}
-	for _, where := range []orm.Filter{id.Contains("aaaa"), email.Contains("a\x00b")} {
+	for _, where := range []orm.Filter{orm.TextField{Field: id}.Contains("aaaa"), email.Contains("a\x00b")} {
 		_, err := members.UpdateMany(where, map[string]any{"nickname": "x"})
 		mustFail("an invalid condition", err)
 		_, err = members.DeleteMany(where)

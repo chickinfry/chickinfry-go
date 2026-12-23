@@ -88,7 +88,7 @@ func TestCompileTextSearchWithAlias(t *testing.T) {
 		},
 		Primary: []string{"id"},
 	}}
-	name, note, weight := Field[string]{Name: "name"}, Field[string]{Name: "note"}, Field[int32]{Name: "weight"}
+	name, note, weight := TextField{Field: Field[string]{Name: "name"}}, TextField{Field: Field[string]{Name: "note"}}, Field[int32]{Name: "weight"}
 	params := []any{int32(7)}
 	sql, err := repository.CompileFilter(
 		And(
@@ -112,10 +112,10 @@ func TestCompileTextSearchWithAlias(t *testing.T) {
 		t.Fatalf("aliased empty contains = %q %v, %v", sql, emptyParams, err)
 	}
 	for _, bad := range []Filter{
-		Field[string]{Name: "id"}.Contains("a"),
-		Field[string]{Name: "created_at"}.StartsWith("2026"),
-		Field[string]{Name: "payload"}.EndsWith("x"),
-		Field[string]{Name: "weight"}.Contains("1"),
+		TextField{Field: Field[string]{Name: "id"}}.Contains("a"),
+		TextField{Field: Field[string]{Name: "created_at"}}.StartsWith("2026"),
+		TextField{Field: Field[string]{Name: "payload"}}.EndsWith("x"),
+		TextField{Field: Field[string]{Name: "weight"}}.Contains("1"),
 		name.Contains("a\x00b"),
 	} {
 		if _, err := repository.CompileFilter(bad, "o", &emptyParams); err == nil {
@@ -171,12 +171,74 @@ func TestCompileFilterParameterLimitAndErrorPreservation(t *testing.T) {
 		want   string
 	}{
 		{And(name.Eq("a"), id.Eq("not-a-uuid")), "invalid ORM UUID"},
-		{Or(name.Eq("a"), id.Contains("x")), "contains, startsWith and endsWith need a string column"},
-		{Not(weight.Contains(1)), "contains, startsWith and endsWith need a string column"},
+		{Or(name.Eq("a"), TextField{Field: id}.Contains("x")), "contains, startsWith and endsWith need a string column"},
+		{Not(Filter{column: "weight", operator: "contains", value: int32(1)}), "contains, startsWith and endsWith need a string column"},
 	} {
 		check := []any{}
 		if _, err := repository.CompileFilter(test.filter, "o", &check); err == nil || err.Error() != test.want {
 			t.Errorf("error = %v; want %q", err, test.want)
+		}
+	}
+}
+
+func TestTextFieldEmbedsFieldAndRestrictsTextSearch(t *testing.T) {
+	textType := reflect.TypeFor[TextField]()
+	stringFieldType := reflect.TypeFor[Field[string]]()
+	intFieldType := reflect.TypeFor[Field[int32]]()
+	for _, method := range []string{"Contains", "StartsWith", "EndsWith"} {
+		if _, ok := textType.MethodByName(method); !ok {
+			t.Errorf("TextField is missing %s", method)
+		}
+		if _, ok := stringFieldType.MethodByName(method); ok {
+			t.Errorf("Field[string] must not expose %s", method)
+		}
+		if _, ok := intFieldType.MethodByName(method); ok {
+			t.Errorf("Field[int32] must not expose %s", method)
+		}
+	}
+
+	repository := Repository{Table: Table{
+		Name:    "organizations",
+		Columns: []Column{{Name: "name", Kind: "string"}},
+		Primary: []string{"name"},
+	}}
+	plain := Field[string]{Name: "name"}
+	text := TextField{Field: plain}
+	// Shared helpers accepting Field[string] can read text.Field directly.
+	var _ Field[string] = text.Field
+
+	for _, pair := range []struct {
+		label       string
+		plain, text Filter
+	}{
+		{"Eq", plain.Eq("a"), text.Eq("a")},
+		{"Ne", plain.Ne("a"), text.Ne("a")},
+		{"Gt", plain.Gt("a"), text.Gt("a")},
+		{"Gte", plain.Gte("a"), text.Gte("a")},
+		{"Lt", plain.Lt("a"), text.Lt("a")},
+		{"Lte", plain.Lte("a"), text.Lte("a")},
+		{"IsIn", plain.IsIn([]string{"a", "b"}), text.IsIn([]string{"a", "b"})},
+		{"IsNull", plain.IsNull(), text.IsNull()},
+		{"IsNotNull", plain.IsNotNull(), text.IsNotNull()},
+	} {
+		plainParams, textParams := []any{}, []any{}
+		plainSQL, plainErr := repository.CompileFilter(pair.plain, "o", &plainParams)
+		textSQL, textErr := repository.CompileFilter(pair.text, "o", &textParams)
+		if plainErr != nil || textErr != nil || plainSQL != textSQL || !reflect.DeepEqual(plainParams, textParams) {
+			t.Errorf("%s: text=%q %v (%v); plain=%q %v (%v)", pair.label, textSQL, textParams, textErr, plainSQL, plainParams, plainErr)
+		}
+	}
+	for _, pair := range []struct {
+		label       string
+		plain, text Order
+	}{
+		{"Asc", plain.Asc(), text.Asc()},
+		{"Desc", plain.Desc(), text.Desc()},
+	} {
+		plainSQL, plainErr := repository.CompileOrderBy([]Order{pair.plain}, "o")
+		textSQL, textErr := repository.CompileOrderBy([]Order{pair.text}, "o")
+		if plainErr != nil || textErr != nil || plainSQL != textSQL {
+			t.Errorf("%s: text=%q (%v); plain=%q (%v)", pair.label, textSQL, textErr, plainSQL, plainErr)
 		}
 	}
 }

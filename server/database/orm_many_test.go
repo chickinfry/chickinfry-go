@@ -62,9 +62,8 @@ func TestORMManyChangesPreserveFilterErrorsBeforeIO(t *testing.T) {
 		want   string
 	}{
 		{"invalid uuid", orm.Field[string]{Name: "id"}.Eq("not-a-uuid"), "invalid ORM UUID"},
-		{"contains on id column", orm.Field[string]{Name: "id"}.Contains("a"), "contains, startsWith and endsWith need a string column"},
-		{"contains on integer column", orm.Field[int32]{Name: "weight"}.Contains(1), "contains, startsWith and endsWith need a string column"},
-		{"contains with string on integer column", orm.Field[string]{Name: "weight"}.Contains("1"), "contains, startsWith and endsWith need a string column"},
+		{"contains on id column", orm.TextField{Field: orm.Field[string]{Name: "id"}}.Contains("a"), "contains, startsWith and endsWith need a string column"},
+		{"contains with string on integer column", orm.TextField{Field: orm.Field[string]{Name: "weight"}}.Contains("1"), "contains, startsWith and endsWith need a string column"},
 	} {
 		for name, change := range manyChanges {
 			if _, err := change(repository, test.filter); err == nil || err.Error() != test.want {
@@ -203,7 +202,7 @@ func TestORMParameterLimitAcrossStatements(t *testing.T) {
 }
 
 func TestORMManyChangesSendOneCountedStatement(t *testing.T) {
-	where := orm.Field[string]{Name: "name"}.Contains("50%_off")
+	where := orm.TextField{Field: orm.Field[string]{Name: "name"}}.Contains("50%_off")
 	for _, test := range []struct {
 		name      string
 		statement string
@@ -243,19 +242,19 @@ func TestORMManyChangesRejectInvalidInputBeforeIO(t *testing.T) {
 		statements = append(statements, sql)
 		return []json.RawMessage{json.RawMessage(`{"count":"1"}`)}, nil
 	})
-	name := orm.Field[string]{Name: "name"}
+	name := orm.TextField{Field: orm.Field[string]{Name: "name"}}
 	for _, patch := range []map[string]any{nil, {}, {"unknown": "x"}, {"id": "other"}, {"tenant": "t"}, {"count": "n"}} {
 		if _, err := repository.UpdateMany(name.Contains("a"), patch); err == nil {
 			t.Fatalf("invalid patch accepted: %v", patch)
 		}
 	}
 	for _, where := range []orm.Filter{
-		orm.Field[string]{Name: "id"}.Contains("a"),
-		orm.Field[string]{Name: "created_at"}.StartsWith("2026"),
-		orm.Field[string]{Name: "created_at"}.EndsWith("Z"),
-		// A number column is also refused by the compiler: Field[int32] has no string Contains.
-		orm.Field[string]{Name: "count"}.Contains("1"),
-		orm.Field[string]{Name: "unknown"}.Contains("a"),
+		orm.TextField{Field: orm.Field[string]{Name: "id"}}.Contains("a"),
+		orm.TextField{Field: orm.Field[string]{Name: "created_at"}}.StartsWith("2026"),
+		orm.TextField{Field: orm.Field[string]{Name: "created_at"}}.EndsWith("Z"),
+		// A number column is also refused by the compiler: Field[int32] has no Contains.
+		orm.TextField{Field: orm.Field[string]{Name: "count"}}.Contains("1"),
+		orm.TextField{Field: orm.Field[string]{Name: "unknown"}}.Contains("a"),
 		name.Contains("a\x00b"),
 		name.Contains("\xff"),
 	} {
@@ -278,7 +277,7 @@ func TestORMManyChangesRejectInvalidCounts(t *testing.T) {
 		}
 		repository := repositoryForTest(t, func(string, []any) ([]json.RawMessage, error) { return rows, nil })
 		for name, change := range manyChanges {
-			if count, err := change(repository, orm.Field[string]{Name: "name"}.Contains("a")); err == nil || count != 0 {
+			if count, err := change(repository, orm.TextField{Field: orm.Field[string]{Name: "name"}}.Contains("a")); err == nil || count != 0 {
 				t.Fatalf("%s accepted %s: %d %v", name, reply, count, err)
 			}
 		}
@@ -286,7 +285,7 @@ func TestORMManyChangesRejectInvalidCounts(t *testing.T) {
 	for _, rows := range [][]json.RawMessage{nil, {}, {json.RawMessage(`{"count":"1"}`), json.RawMessage(`{"count":"1"}`)}} {
 		repository := repositoryForTest(t, func(string, []any) ([]json.RawMessage, error) { return rows, nil })
 		for name, change := range manyChanges {
-			if _, err := change(repository, orm.Field[string]{Name: "name"}.Contains("a")); err == nil {
+			if _, err := change(repository, orm.TextField{Field: orm.Field[string]{Name: "name"}}.Contains("a")); err == nil {
 				t.Fatalf("%s accepted %d reply rows", name, len(rows))
 			}
 		}
@@ -305,10 +304,10 @@ func TestORMFindFirstReadsOneRowWithLimitOne(t *testing.T) {
 		params []any
 	}{
 		{"no options", orm.FindFirst{}, findFirstSelection + ` limit $1`, []any{float64(1)}},
-		{"condition", orm.FindFirst{Where: orm.Field[string]{Name: "name"}.Contains("a")}, findFirstSelection + ` where "name" like $1 escape '\' limit $2`, []any{"%a%", float64(1)}},
+		{"condition", orm.FindFirst{Where: orm.TextField{Field: orm.Field[string]{Name: "name"}}.Contains("a")}, findFirstSelection + ` where "name" like $1 escape '\' limit $2`, []any{"%a%", float64(1)}},
 		{
 			"condition, order and offset",
-			orm.FindFirst{Where: orm.Field[string]{Name: "name"}.Contains("a"), OrderBy: []orm.Order{orm.Field[string]{Name: "name"}.Desc(), orm.Field[int32]{Name: "id"}.Asc()}, Offset: &offset},
+			orm.FindFirst{Where: orm.TextField{Field: orm.Field[string]{Name: "name"}}.Contains("a"), OrderBy: []orm.Order{orm.Field[string]{Name: "name"}.Desc(), orm.Field[int32]{Name: "id"}.Asc()}, Offset: &offset},
 			findFirstSelection + ` where "name" like $1 escape '\' order by "name" desc, "id" asc limit $2 offset $3`,
 			[]any{"%a%", float64(1), float64(3)},
 		},
@@ -336,10 +335,10 @@ func TestORMFindFirstReadsOneRowWithLimitOne(t *testing.T) {
 		})
 	}
 	for _, option := range []orm.FindFirst{
-		{Where: orm.Field[string]{Name: "id"}.Contains("a")},
-		{Where: orm.Field[string]{Name: "unknown"}.Contains("a")},
-		{Where: orm.Field[string]{Name: "count"}.StartsWith("1")},
-		{Where: orm.Field[string]{Name: "name"}.EndsWith("a\x00b")},
+		{Where: orm.TextField{Field: orm.Field[string]{Name: "id"}}.Contains("a")},
+		{Where: orm.TextField{Field: orm.Field[string]{Name: "unknown"}}.Contains("a")},
+		{Where: orm.TextField{Field: orm.Field[string]{Name: "count"}}.StartsWith("1")},
+		{Where: orm.TextField{Field: orm.Field[string]{Name: "name"}}.EndsWith("a\x00b")},
 		{OrderBy: []orm.Order{{}}},
 	} {
 		statements := 0
@@ -380,7 +379,7 @@ func TestORMFindFirstSharesTheShareLockRules(t *testing.T) {
 }
 
 func TestORMTextSearchRendersEscapedPatterns(t *testing.T) {
-	note, email := orm.Field[string]{Name: "name"}, orm.Field[string]{Name: "tenant"}
+	note, email := orm.TextField{Field: orm.Field[string]{Name: "name"}}, orm.TextField{Field: orm.Field[string]{Name: "tenant"}}
 	prefix := `select count(*)::text as count from "items" where `
 	for _, test := range []struct {
 		name   string

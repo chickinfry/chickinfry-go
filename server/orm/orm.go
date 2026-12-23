@@ -79,19 +79,26 @@ func (field Field[T]) IsIn(values []T) Filter {
 	return Filter{column: field.Name, operator: "in", value: items}
 }
 
+// TextField provides typed predicates, including literal text search, for one
+// generated string column. Its embedded Field provides Eq, IsIn, Asc, and the
+// other operators shared by all column types.
+type TextField struct {
+	Field[string]
+}
+
 // Contains matches rows whose text holds value as written: %, _ and a backslash
 // in value are ordinary characters. The match is case-sensitive and needs a string column.
-func (field Field[T]) Contains(value T) Filter {
+func (field TextField) Contains(value string) Filter {
 	return Filter{column: field.Name, operator: "contains", value: value}
 }
 
 // StartsWith matches rows whose text begins with value as written; see Contains.
-func (field Field[T]) StartsWith(value T) Filter {
+func (field TextField) StartsWith(value string) Filter {
 	return Filter{column: field.Name, operator: "startsWith", value: value}
 }
 
 // EndsWith matches rows whose text ends with value as written; see Contains.
-func (field Field[T]) EndsWith(value T) Filter {
+func (field TextField) EndsWith(value string) Filter {
 	return Filter{column: field.Name, operator: "endsWith", value: value}
 }
 
