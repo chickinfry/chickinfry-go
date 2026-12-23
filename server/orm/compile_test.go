@@ -74,3 +74,109 @@ func TestCompileOrderByWithAlias(t *testing.T) {
 		t.Error("an invalid alias must be rejected")
 	}
 }
+
+func TestCompileTextSearchWithAlias(t *testing.T) {
+	repository := Repository{Table: Table{
+		Name: "organizations",
+		Columns: []Column{
+			{Name: "id", Kind: "id", Primary: true},
+			{Name: "name", Kind: "string"},
+			{Name: "note", Kind: "string", Nullable: true},
+			{Name: "weight", Kind: "integer"},
+			{Name: "created_at", Kind: "timestamp"},
+			{Name: "payload", Kind: "jsonb"},
+		},
+		Primary: []string{"id"},
+	}}
+	name, note, weight := Field[string]{Name: "name"}, Field[string]{Name: "note"}, Field[int32]{Name: "weight"}
+	params := []any{int32(7)}
+	sql, err := repository.CompileFilter(
+		And(
+			name.Contains(`50%_off\x`),
+			Or(note.StartsWith("a_b"), Not(note.EndsWith("a%b"))),
+			weight.Gte(1),
+		),
+		"o",
+		&params,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `("o"."name" like $2 escape '\' and ("o"."note" like $3 escape '\' or not ("o"."note" like $4 escape '\')) and "o"."weight" >= $5)`
+	wantParams := []any{int32(7), `%50\%\_off\\x%`, `a\_b%`, `%a\%b`, int32(1)}
+	if sql != want || !reflect.DeepEqual(params, wantParams) {
+		t.Fatalf("aliased text search = %q %v; want %q %v", sql, params, want, wantParams)
+	}
+	emptyParams := []any{}
+	if sql, err := repository.CompileFilter(note.Contains(""), "o", &emptyParams); err != nil || sql != `"o"."note" like $1 escape '\'` || !reflect.DeepEqual(emptyParams, []any{"%%"}) {
+		t.Fatalf("aliased empty contains = %q %v, %v", sql, emptyParams, err)
+	}
+	for _, bad := range []Filter{
+		Field[string]{Name: "id"}.Contains("a"),
+		Field[string]{Name: "created_at"}.StartsWith("2026"),
+		Field[string]{Name: "payload"}.EndsWith("x"),
+		Field[string]{Name: "weight"}.Contains("1"),
+		name.Contains("a\x00b"),
+	} {
+		if _, err := repository.CompileFilter(bad, "o", &emptyParams); err == nil {
+			t.Errorf("invalid aliased text search accepted: %#v", bad)
+		}
+	}
+	if _, err := repository.CompileFilter(name.Contains("a"), "o; drop table organizations", &emptyParams); err == nil {
+		t.Error("invalid alias must be rejected for text search")
+	}
+}
+
+func TestCompileFilterParameterLimitAndErrorPreservation(t *testing.T) {
+	repository := Repository{Table: Table{
+		Name: "organizations",
+		Columns: []Column{
+			{Name: "id", Kind: "id", Primary: true},
+			{Name: "name", Kind: "string"},
+			{Name: "weight", Kind: "integer"},
+		},
+		Primary: []string{"id"},
+	}}
+	id, name, weight := Field[string]{Name: "id"}, Field[string]{Name: "name"}, Field[int32]{Name: "weight"}
+	values := func(size int) []int32 {
+		items := make([]int32, size)
+		for index := range items {
+			items[index] = int32(index)
+		}
+		return items
+	}
+	params := []any{}
+	if _, err := repository.CompileFilter(weight.IsIn(values(MaxParameters)), "o", &params); err != nil || len(params) != MaxParameters {
+		t.Fatalf("at limit = %d, %v", len(params), err)
+	}
+	if err := CheckParameterLimit(params); err != nil {
+		t.Fatalf("CheckParameterLimit at limit: %v", err)
+	}
+	if err := CheckParameterLimit(append(append([]any{}, params...), int32(1))); err == nil {
+		t.Fatal("CheckParameterLimit over limit accepted")
+	}
+	over := []any{}
+	if _, err := repository.CompileFilter(weight.IsIn(values(MaxParameters+1)), "o", &over); err == nil {
+		t.Fatal("CompileFilter over limit accepted")
+	}
+	full := make([]any, MaxParameters)
+	if _, err := repository.CompileFilter(name.Eq("x"), "o", &full); err == nil {
+		t.Fatal("CompileFilter appending past limit accepted")
+	}
+	if _, err := repository.CompileFilter(name.Eq("x"), "o", nil); err == nil {
+		t.Fatal("CompileFilter with nil params accepted")
+	}
+	for _, test := range []struct {
+		filter Filter
+		want   string
+	}{
+		{And(name.Eq("a"), id.Eq("not-a-uuid")), "invalid ORM UUID"},
+		{Or(name.Eq("a"), id.Contains("x")), "contains, startsWith and endsWith need a string column"},
+		{Not(weight.Contains(1)), "contains, startsWith and endsWith need a string column"},
+	} {
+		check := []any{}
+		if _, err := repository.CompileFilter(test.filter, "o", &check); err == nil || err.Error() != test.want {
+			t.Errorf("error = %v; want %q", err, test.want)
+		}
+	}
+}

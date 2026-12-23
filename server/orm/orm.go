@@ -78,6 +78,23 @@ func (field Field[T]) IsIn(values []T) Filter {
 	}
 	return Filter{column: field.Name, operator: "in", value: items}
 }
+
+// Contains matches rows whose text holds value as written: %, _ and a backslash
+// in value are ordinary characters. The match is case-sensitive and needs a string column.
+func (field Field[T]) Contains(value T) Filter {
+	return Filter{column: field.Name, operator: "contains", value: value}
+}
+
+// StartsWith matches rows whose text begins with value as written; see Contains.
+func (field Field[T]) StartsWith(value T) Filter {
+	return Filter{column: field.Name, operator: "startsWith", value: value}
+}
+
+// EndsWith matches rows whose text ends with value as written; see Contains.
+func (field Field[T]) EndsWith(value T) Filter {
+	return Filter{column: field.Name, operator: "endsWith", value: value}
+}
+
 func (field Field[T]) IsNull() Filter    { return Filter{column: field.Name, operator: "is null"} }
 func (field Field[T]) IsNotNull() Filter { return Filter{column: field.Name, operator: "is not null"} }
 func (field Field[T]) Asc() Order        { return Order{column: field.Name} }
@@ -115,11 +132,46 @@ type Lock string
 // whose host advertises shared row locks and is rejected before querying otherwise.
 const LockShare Lock = "share"
 
+// FindFirst reads one row. Without OrderBy the database chooses which matching row
+// arrives, so the row is not defined until an order is given.
+type FindFirst struct {
+	Where   Filter
+	OrderBy []Order
+	Offset  *int32
+	Lock    Lock
+}
+
 // FindByIDOptions selects optional FindByID behavior.
 type FindByIDOptions struct{ Lock Lock }
 
-// maxParameters is the PostgreSQL wire protocol limit on bound values per statement.
-const maxParameters = 65535
+// MaxParameters is the PostgreSQL wire protocol limit on bound values per statement.
+const MaxParameters = 65535
+
+const maxParameters = MaxParameters
+
+// CheckParameterLimit rejects a bound parameter slice that exceeds MaxParameters.
+// Generated code that appends values after CompileFilter should call this before sending SQL.
+func CheckParameterLimit(params []any) error {
+	if len(params) > MaxParameters {
+		return errors.New("statement exceeds the database parameter limit")
+	}
+	return nil
+}
+
+func appendParameter(params *[]any, values ...any) error {
+	if len(*params)+len(values) > MaxParameters {
+		return errors.New("statement exceeds the database parameter limit")
+	}
+	*params = append(*params, values...)
+	return nil
+}
+
+func (repository Repository) query(sql string, params []any) ([]json.RawMessage, error) {
+	if err := CheckParameterLimit(params); err != nil {
+		return nil, err
+	}
+	return repository.Connection.Query(sql, params)
+}
 
 // Repository binds one generated table to a request or transaction connection.
 type Repository struct {
@@ -306,7 +358,7 @@ func (repository Repository) insert(values map[string]any, upsert bool) (json.Ra
 		}
 		sql += " on conflict (" + strings.Join(primary, ", ") + ") do update set " + strings.Join(sets, ", ")
 	}
-	rows, err := repository.Connection.Query(sql+" returning "+selection, params)
+	rows, err := repository.query(sql+" returning "+selection, params)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +436,7 @@ func (repository Repository) InsertMany(rows []map[string]any) error {
 		}
 		tuples = append(tuples, "("+strings.Join(placeholders, ", ")+")")
 	}
-	_, err = repository.Connection.Query("insert into "+table+" ("+strings.Join(names, ", ")+") values "+strings.Join(tuples, ", "), params)
+	_, err = repository.query("insert into "+table+" ("+strings.Join(names, ", ")+") values "+strings.Join(tuples, ", "), params)
 	return err
 }
 
@@ -414,7 +466,7 @@ func (repository Repository) FindByID(key map[string]any, options ...FindByIDOpt
 	if err != nil {
 		return nil, err
 	}
-	rows, err := repository.Connection.Query("select "+selection+" from "+table+" where "+where+lock, params)
+	rows, err := repository.query("select "+selection+" from "+table+" where "+where+lock, params)
 	if err != nil {
 		return nil, err
 	}
@@ -533,7 +585,9 @@ func (repository Repository) keysetAt(alias string, filter Filter, params *[]any
 		columns = append(columns, name)
 		values = append(values, last.value)
 	}
-	*params = append(*params, values...)
+	if err := appendParameter(params, values...); err != nil {
+		return "", false, err
+	}
 	placeholders := []string{}
 	for index := range columns {
 		placeholders = append(placeholders, fmt.Sprintf("$%d", len(*params)-count+index+1))
@@ -547,9 +601,17 @@ func (repository Repository) filter(filter Filter, params *[]any, depth int) (st
 
 // CompileFilter renders filter as SQL for generated code that reads the table
 // under a table alias, appending the bound values to params. It applies the
-// validation and the OR row comparison rewrite of FindMany. An empty alias
-// names no table.
+// validation, the OR row comparison rewrite of FindMany, and MaxParameters.
+// If generated code appends more bound values after CompileFilter, call
+// CheckParameterLimit on the final slice before executing the statement.
+// An empty alias names no table.
 func (repository Repository) CompileFilter(filter Filter, alias string, params *[]any) (string, error) {
+	if params == nil {
+		return "", errors.New("missing ORM parameter slice")
+	}
+	if err := CheckParameterLimit(*params); err != nil {
+		return "", err
+	}
 	return repository.renderAt(alias, filter, params, 0, true)
 }
 
@@ -602,7 +664,10 @@ func (repository Repository) renderAt(alias string, filter Filter, params *[]any
 		parts := []string{}
 		for _, child := range filter.children {
 			part, err := repository.renderAt(alias, child, params, depth+1, rewrite)
-			if err != nil || part == "" {
+			if err != nil {
+				return "", err
+			}
+			if part == "" {
 				return "", errors.New("invalid ORM filter")
 			}
 			parts = append(parts, part)
@@ -623,6 +688,23 @@ func (repository Repository) renderAt(alias string, filter Filter, params *[]any
 	if filter.operator == "is null" || filter.operator == "is not null" {
 		return name + " " + filter.operator, nil
 	}
+	if filter.operator == "contains" || filter.operator == "startsWith" || filter.operator == "endsWith" {
+		if column.Kind != "string" {
+			return "", errors.New("contains, startsWith and endsWith need a string column")
+		}
+		text, ok := filter.value.(string)
+		if !ok {
+			return "", errors.New("invalid ORM string")
+		}
+		if err := validate(column, text); err != nil {
+			return "", err
+		}
+		pattern, _ := textPattern(filter.operator, text)
+		if err := appendParameter(params, pattern); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s like $%d escape '\\'", name, len(*params)), nil
+	}
 	if filter.operator == "in" {
 		values, ok := filter.value.([]any)
 		if !ok {
@@ -630,6 +712,9 @@ func (repository Repository) renderAt(alias string, filter Filter, params *[]any
 		}
 		if len(values) == 0 {
 			return "1 = 0", nil
+		}
+		if len(*params)+len(values) > MaxParameters {
+			return "", errors.New("statement exceeds the database parameter limit")
 		}
 		placeholders := []string{}
 		for _, value := range values {
@@ -639,7 +724,9 @@ func (repository Repository) renderAt(alias string, filter Filter, params *[]any
 			if err := validate(column, value); err != nil {
 				return "", err
 			}
-			*params = append(*params, value)
+			if err := appendParameter(params, value); err != nil {
+				return "", err
+			}
 			placeholders = append(placeholders, fmt.Sprintf("$%d", len(*params)))
 		}
 		return name + " in (" + strings.Join(placeholders, ", ") + ")", nil
@@ -653,13 +740,68 @@ func (repository Repository) renderAt(alias string, filter Filter, params *[]any
 	if err := validate(column, filter.value); err != nil {
 		return "", err
 	}
-	*params = append(*params, filter.value)
+	if err := appendParameter(params, filter.value); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("%s %s $%d", name, filter.operator, len(*params)), nil
+}
+
+// textPattern builds the LIKE pattern of a text search operator from the value
+// as written and reports false for every other operator. An empty value matches
+// every row that is not NULL.
+func textPattern(operator string, value any) (string, bool) {
+	text, ok := value.(string)
+	if !ok {
+		return "", false
+	}
+	text = escapeLike(text)
+	switch operator {
+	case "contains":
+		return "%" + text + "%", true
+	case "startsWith":
+		return text + "%", true
+	case "endsWith":
+		return "%" + text, true
+	}
+	return "", false
+}
+
+// escapeLike makes %, _ and a backslash ordinary characters. The statement names
+// the backslash in its ESCAPE clause.
+func escapeLike(value string) string {
+	value = strings.ReplaceAll(value, "\\", "\\\\")
+	value = strings.ReplaceAll(value, "%", "\\%")
+	return strings.ReplaceAll(value, "_", "\\_")
 }
 
 // FindMany returns the ordered rows matching typed predicates.
 func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, error) {
-	lock, err := repository.lock(options.Lock)
+	return repository.find(options.Where, options.OrderBy, options.Limit, options.Offset, options.Lock)
+}
+
+// FindFirst returns the first row matching typed predicates and one optional
+// options value, or nil when no row matches. It sends one statement with limit 1.
+func (repository Repository) FindFirst(options ...FindFirst) (json.RawMessage, error) {
+	if len(options) > 1 {
+		return nil, errors.New("FindFirst accepts one options value")
+	}
+	var option FindFirst
+	if len(options) == 1 {
+		option = options[0]
+	}
+	one := int32(1)
+	rows, err := repository.find(option.Where, option.OrderBy, &one, option.Offset, option.Lock)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return rows[0], nil
+}
+
+func (repository Repository) find(where Filter, orders []Order, limit, offset *int32, lock Lock) ([]json.RawMessage, error) {
+	lockClause, err := repository.lock(lock)
 	if err != nil {
 		return nil, err
 	}
@@ -672,25 +814,25 @@ func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, erro
 		return nil, err
 	}
 	params := []any{}
-	where, err := repository.filter(options.Where, &params, 0)
+	predicate, err := repository.filter(where, &params, 0)
 	if err != nil {
 		return nil, err
 	}
 	sql := "select " + selection + " from " + table
-	if where != "" {
-		sql += " where " + where
+	if predicate != "" {
+		sql += " where " + predicate
 	}
-	orders, err := repository.orderAt(options.OrderBy, "")
+	ordered, err := repository.orderAt(orders, "")
 	if err != nil {
 		return nil, err
 	}
-	if len(orders) > 0 {
-		sql += " order by " + strings.Join(orders, ", ")
+	if len(ordered) > 0 {
+		sql += " order by " + strings.Join(ordered, ", ")
 	}
 	for _, item := range []struct {
 		name  string
 		value *int32
-	}{{"limit", options.Limit}, {"offset", options.Offset}} {
+	}{{"limit", limit}, {"offset", offset}} {
 		if item.value != nil {
 			if *item.value < 0 {
 				return nil, errors.New("negative ORM pagination")
@@ -699,7 +841,7 @@ func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, erro
 			sql += fmt.Sprintf(" %s $%d", item.name, len(params))
 		}
 	}
-	return repository.Connection.Query(sql+lock, params)
+	return repository.query(sql+lockClause, params)
 }
 
 // orderAt renders each order as a column of the table reached through alias
@@ -747,17 +889,22 @@ func (repository Repository) Count(where ...Filter) (int64, error) {
 	if predicate != "" {
 		sql += " where " + predicate
 	}
-	rows, err := repository.Connection.Query(sql, params)
+	rows, err := repository.query(sql, params)
 	if err != nil {
 		return 0, err
 	}
 	if len(rows) != 1 {
 		return 0, errors.New("count did not return one row")
 	}
+	return rowCount(rows[0])
+}
+
+// rowCount reads the exact count a count statement returns as text.
+func rowCount(row json.RawMessage) (int64, error) {
 	var result struct {
 		Count string `json:"count"`
 	}
-	if host.Decode(rows[0], &result) != nil {
+	if host.Decode(row, &result) != nil {
 		return 0, errors.New("invalid ORM row count")
 	}
 	// Counts stay exact in every SDK language, so they are limited to 2^53-1.
@@ -766,6 +913,75 @@ func (repository Repository) Count(where ...Filter) (int64, error) {
 		return 0, errors.New("invalid ORM row count")
 	}
 	return int64(count), nil
+}
+
+// UpdateMany changes the supplied mutable columns on every row matching where
+// with one statement and returns how many rows changed. A missing condition is
+// rejected, so an omitted filter cannot change the whole table.
+func (repository Repository) UpdateMany(where Filter, patch map[string]any) (int64, error) {
+	if where.operator == "" {
+		return 0, errors.New("UpdateMany requires a condition")
+	}
+	table, err := quote(repository.Table.Name)
+	if err != nil {
+		return 0, err
+	}
+	columns, _, values, err := repository.values(patch, false)
+	if err != nil {
+		return 0, err
+	}
+	sets := []string{}
+	params := []any{}
+	for index, column := range columns {
+		params = append(params, values[index])
+		sets = append(sets, fmt.Sprintf("%s = $%d", column, len(params)))
+	}
+	if len(sets) == 0 {
+		return 0, errors.New("empty ORM update")
+	}
+	predicate, err := repository.filter(where, &params, 0)
+	if err != nil {
+		return 0, err
+	}
+	if predicate == "" {
+		return 0, errors.New("UpdateMany requires a condition")
+	}
+	rows, err := repository.query("with updated as (update "+table+" set "+strings.Join(sets, ", ")+" where "+predicate+" returning 1) select count(*)::text as count from updated", params)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 {
+		return 0, errors.New("update count did not return one row")
+	}
+	return rowCount(rows[0])
+}
+
+// DeleteMany removes every row matching where with one statement and returns
+// how many rows were deleted. A missing condition is rejected.
+func (repository Repository) DeleteMany(where Filter) (int64, error) {
+	if where.operator == "" {
+		return 0, errors.New("DeleteMany requires a condition")
+	}
+	table, err := quote(repository.Table.Name)
+	if err != nil {
+		return 0, err
+	}
+	params := []any{}
+	predicate, err := repository.filter(where, &params, 0)
+	if err != nil {
+		return 0, err
+	}
+	if predicate == "" {
+		return 0, errors.New("DeleteMany requires a condition")
+	}
+	rows, err := repository.query("with deleted as (delete from "+table+" where "+predicate+" returning 1) select count(*)::text as count from deleted", params)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 {
+		return 0, errors.New("delete count did not return one row")
+	}
+	return rowCount(rows[0])
 }
 
 // Update changes mutable columns on one primary-key-addressed row or returns not_found.
@@ -843,7 +1059,10 @@ func (repository Repository) update(key map[string]any, condition Filter, patch 
 	}
 	if conditional {
 		predicate, err := repository.filter(condition, &params, 0)
-		if err != nil || predicate == "" {
+		if err != nil {
+			return nil, err
+		}
+		if predicate == "" {
 			return nil, errors.New("conditional update requires a predicate")
 		}
 		where += " and (" + predicate + ")"
@@ -852,7 +1071,7 @@ func (repository Repository) update(key map[string]any, condition Filter, patch 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := repository.Connection.Query("update "+table+" set "+strings.Join(sets, ", ")+" where "+where+" returning "+selection, params)
+	rows, err := repository.query("update "+table+" set "+strings.Join(sets, ", ")+" where "+where+" returning "+selection, params)
 	if err != nil {
 		return nil, err
 	}
@@ -883,7 +1102,7 @@ func (repository Repository) Delete(key map[string]any) (json.RawMessage, error)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := repository.Connection.Query("delete from "+table+" where "+where+" returning "+selection, params)
+	rows, err := repository.query("delete from "+table+" where "+where+" returning "+selection, params)
 	if err != nil {
 		return nil, err
 	}
