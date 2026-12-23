@@ -433,6 +433,10 @@ func (repository Repository) FindByID(key map[string]any, options ...FindByIDOpt
 // and value, and every comparison must point the same way, with >= or <=
 // allowed only on the last column. Anything else reports false and stays as is.
 func (repository Repository) keyset(filter Filter, params *[]any) (string, bool, error) {
+	return repository.keysetAt("", filter, params)
+}
+
+func (repository Repository) keysetAt(alias string, filter Filter, params *[]any) (string, bool, error) {
 	// terms holds, for every alternative of the disjunction, its comparisons in column order.
 	terms := [][]Filter{}
 	var split func(Filter, []Filter)
@@ -522,7 +526,7 @@ func (repository Repository) keyset(filter Filter, params *[]any) (string, bool,
 		if err := validate(column, last.value); err != nil {
 			return "", false, err
 		}
-		name, err := quote(last.column)
+		name, err := columnAt(alias, last.column)
 		if err != nil {
 			return "", false, err
 		}
@@ -538,10 +542,48 @@ func (repository Repository) keyset(filter Filter, params *[]any) (string, bool,
 }
 
 func (repository Repository) filter(filter Filter, params *[]any, depth int) (string, error) {
-	return repository.render(filter, params, depth, true)
+	return repository.renderAt("", filter, params, depth, true)
+}
+
+// CompileFilter renders filter as SQL for generated code that reads the table
+// under a table alias, appending the bound values to params. It applies the
+// validation and the OR row comparison rewrite of FindMany. An empty alias
+// names no table.
+func (repository Repository) CompileFilter(filter Filter, alias string, params *[]any) (string, error) {
+	return repository.renderAt(alias, filter, params, 0, true)
+}
+
+// CompileOrderBy renders orders as SQL for generated code that reads the table
+// under a table alias, or an empty string for no order.
+func (repository Repository) CompileOrderBy(orders []Order, alias string) (string, error) {
+	rendered, err := repository.orderAt(orders, alias)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(rendered, ", "), nil
+}
+
+// columnAt quotes a column of the table reached through alias.
+func columnAt(alias, column string) (string, error) {
+	name, err := quote(column)
+	if err != nil {
+		return "", err
+	}
+	if alias == "" {
+		return name, nil
+	}
+	prefix, err := quote(alias)
+	if err != nil {
+		return "", err
+	}
+	return prefix + "." + name, nil
 }
 
 func (repository Repository) render(filter Filter, params *[]any, depth int, rewrite bool) (string, error) {
+	return repository.renderAt("", filter, params, depth, rewrite)
+}
+
+func (repository Repository) renderAt(alias string, filter Filter, params *[]any, depth int, rewrite bool) (string, error) {
 	if depth > 64 {
 		return "", errors.New("ORM filter too deep")
 	}
@@ -553,13 +595,13 @@ func (repository Repository) render(filter Filter, params *[]any, depth int, rew
 			return "", errors.New("invalid ORM filter")
 		}
 		if rewrite && filter.operator == "or" {
-			if sql, ok, err := repository.keyset(filter, params); err != nil || ok {
+			if sql, ok, err := repository.keysetAt(alias, filter, params); err != nil || ok {
 				return sql, err
 			}
 		}
 		parts := []string{}
 		for _, child := range filter.children {
-			part, err := repository.render(child, params, depth+1, rewrite)
+			part, err := repository.renderAt(alias, child, params, depth+1, rewrite)
 			if err != nil || part == "" {
 				return "", errors.New("invalid ORM filter")
 			}
@@ -574,7 +616,7 @@ func (repository Repository) render(filter Filter, params *[]any, depth int, rew
 	if err != nil {
 		return "", err
 	}
-	name, err := quote(filter.column)
+	name, err := columnAt(alias, filter.column)
 	if err != nil {
 		return "", err
 	}
@@ -638,21 +680,9 @@ func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, erro
 	if where != "" {
 		sql += " where " + where
 	}
-	orders := []string{}
-	for _, order := range options.OrderBy {
-		if _, err := repository.column(order.column); err != nil {
-			return nil, err
-		}
-		name, err := quote(order.column)
-		if err != nil {
-			return nil, err
-		}
-		if order.descending {
-			name += " desc"
-		} else {
-			name += " asc"
-		}
-		orders = append(orders, name)
+	orders, err := repository.orderAt(options.OrderBy, "")
+	if err != nil {
+		return nil, err
 	}
 	if len(orders) > 0 {
 		sql += " order by " + strings.Join(orders, ", ")
@@ -670,6 +700,28 @@ func (repository Repository) FindMany(options FindMany) ([]json.RawMessage, erro
 		}
 	}
 	return repository.Connection.Query(sql+lock, params)
+}
+
+// orderAt renders each order as a column of the table reached through alias
+// and its direction.
+func (repository Repository) orderAt(orders []Order, alias string) ([]string, error) {
+	rendered := []string{}
+	for _, order := range orders {
+		if _, err := repository.column(order.column); err != nil {
+			return nil, err
+		}
+		name, err := columnAt(alias, order.column)
+		if err != nil {
+			return nil, err
+		}
+		if order.descending {
+			name += " desc"
+		} else {
+			name += " asc"
+		}
+		rendered = append(rendered, name)
+	}
+	return rendered, nil
 }
 
 // Count returns the number of rows matching the optional filter; omitting it,
