@@ -71,10 +71,13 @@ var ErrNotImplemented error = errors.New("not_implemented")
 
 // Request contains the transport metadata and validated request handle.
 type Request struct {
-	Authorization  *string         `json:"authorization"`
-	Cookie         *string         `json:"cookie"`
-	Origin         *string         `json:"origin"`
-	Authorize      json.RawMessage `json:"authorize"`
+	Authorization *string         `json:"authorization"`
+	Cookie        *string         `json:"cookie"`
+	Origin        *string         `json:"origin"`
+	Authorize     json.RawMessage `json:"authorize"`
+	// Internal is set only by the host frame for a server-only call. It is
+	// never taken from the method, path, headers, or body.
+	Internal       bool            `json:"internal"`
 	RID            int64           `json:"rid"`
 	Method         string          `json:"method"`
 	Path           string          `json:"path"`

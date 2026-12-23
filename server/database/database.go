@@ -90,6 +90,71 @@ func (connection *Connection) SupportsShareLock() bool {
 	return connection.active() == nil && connection.lease != 0 && connection.shareLock
 }
 
+// QueueMessage is one queued server-only operation in wire form. Unset
+// optional fields leave the frame.
+type QueueMessage struct {
+	Operation      string         `json:"operation"`
+	Input          map[string]any `json:"input"`
+	Retries        int            `json:"retries"`
+	DelayMs        int64          `json:"delayMs,omitempty"`
+	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
+	OrderingKey    string         `json:"orderingKey,omitempty"`
+}
+
+// ErrCommitUnknown reports a message sent outside a transaction whose storage
+// the host did not confirm. The message may or may not be stored.
+var ErrCommitUnknown = errors.New("transaction commit outcome is unknown")
+
+// Enqueue writes one queued message through the database port and returns its
+// message ID. Generated server code calls it for an application's queue send;
+// applications do not call it directly. On a transaction connection the message
+// commits with that transaction, and a reply that is lost fails with
+// service_unavailable so the caller can roll back. On any other connection the
+// message commits on its own, and a reply that is lost or cannot be read
+// returns ErrCommitUnknown rather than guessing.
+func (connection *Connection) Enqueue(message QueueMessage) (string, error) {
+	if err := connection.active(); err != nil {
+		return "", err
+	}
+	if message.Input == nil {
+		return "", errors.New("queue message input must be an object")
+	}
+	reply, err := connection.call("db", struct {
+		RID int64  `json:"rid"`
+		Op  string `json:"op"`
+		QueueMessage
+		Lease int64 `json:"lease,omitempty"`
+	}{RID: connection.rid, Op: "enqueue", QueueMessage: message, Lease: connection.lease})
+	if err != nil {
+		return "", connection.lostReply()
+	}
+	var id string
+	if err := host.Envelope(reply, "id", &id); err != nil {
+		if failure, ok := errors.AsType[*host.Error](err); ok {
+			if failure.Code == "commit_unknown" {
+				return "", ErrCommitUnknown
+			}
+			return "", failure
+		}
+		return "", connection.lostReply()
+	}
+	if id == "" {
+		return "", &host.Error{Code: "service_unavailable"}
+	}
+	return id, nil
+}
+
+// lostReply reports a frame the host never answered readably. A transaction
+// lease keeps the outcome open for the caller's rollback, so it reports the
+// lease unavailable. A request connection commits on its own, so the outcome
+// is unknown.
+func (connection *Connection) lostReply() error {
+	if connection.lease == 0 {
+		return ErrCommitUnknown
+	}
+	return &host.Error{Code: "service_unavailable"}
+}
+
 // Transaction runs the callback on the same lease and never retries a commit.
 func (connection *Connection) Transaction(run func(*Connection) error) (err error) {
 	if err := connection.active(); err != nil {

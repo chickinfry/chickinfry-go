@@ -232,6 +232,67 @@ func TestPublicRequestFiltersManuallyConstructedHeaders(t *testing.T) {
 	}
 }
 
+// The host marks a server-only call with its own request frame field. Nothing a
+// caller sends reaches that field: headers, the path and the body stay data.
+func TestInternalCallMarkerComesOnlyFromTheHostFrame(t *testing.T) {
+	for _, test := range []struct {
+		name, path, fields, body string
+		afterBody, internal      bool
+		status                   int32
+	}{
+		{"host marker", "/probe.run", `"internal":true`, `{}`, false, true, 200},
+		{"marker after the body", "/probe.run", "", `{}`, true, true, 200},
+		{"absent marker", "/probe.run", "", `{}`, false, false, 200},
+		{"internal path without the marker", "/__internal/probe.run", "", `{}`, false, false, 200},
+		{"false marker", "/probe.run", `"internal":false`, `{}`, false, false, 200},
+		{"null marker", "/probe.run", `"internal":null`, `{}`, false, false, 200},
+		{"header named internal", "/probe.run", `"headers":{"internal":["true"]}`, `{}`, false, false, 200},
+		{"header carrying the marker name", "/probe.run", `"headers":{"x-chik-internal":["true"],"X-Chik-Internal":["1"]}`, `{}`, false, false, 200},
+		{"body carrying the marker", "/probe.run", "", `{"internal":true}`, false, false, 200},
+		{"body ending like a frame field", "/probe.run", "", `{},"internal":true`, false, false, 200},
+		{"string marker", "/probe.run", `"internal":"true"`, `{}`, false, false, 400},
+		{"number marker", "/probe.run", `"internal":1`, `{}`, false, false, 400},
+		{"object marker", "/probe.run", `"internal":{}`, `{}`, false, false, 400},
+		{"duplicate marker", "/probe.run", `"internal":false,"internal":true`, `{}`, false, false, 400},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			resetRuntime(t)
+			fields := ""
+			if test.fields != "" {
+				fields = "," + test.fields
+			}
+			frame := fmt.Sprintf(`{"rid":1,"method":"POST","path":%q%s,"body_size":%d,"body":%s}`, test.path, fields, len(test.body), test.body)
+			if test.afterBody {
+				frame = frame[:len(frame)-1] + `,"internal":true}`
+			}
+			called := false
+			Register(func(request Request) (any, error) {
+				called = true
+				if public := request.Public(); public.Internal != test.internal {
+					t.Errorf("public request internal=%t, want %t", public.Internal, test.internal)
+				}
+				if string(request.Body) != test.body {
+					t.Errorf("body %s, want %s", request.Body, test.body)
+				}
+				return map[string]bool{"internal": request.Internal}, nil
+			})
+			status := handleFrame([]byte(frame))
+			if status != test.status {
+				t.Fatalf("status=%d body=%s, want %d", status, output, test.status)
+			}
+			if test.status == 400 {
+				if called || string(output) != `{"error":"invalid_input"}` {
+					t.Fatalf("rejected marker reached the dispatcher: called=%t body=%s", called, output)
+				}
+				return
+			}
+			if want := fmt.Sprintf(`{"internal":%t}`, test.internal); string(output) != want {
+				t.Fatalf("dispatcher saw %s, want %s", output, want)
+			}
+		})
+	}
+}
+
 func TestDispatchOperationErrorDetails(t *testing.T) {
 	for _, test := range []struct {
 		name, code, want   string
