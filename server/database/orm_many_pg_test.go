@@ -377,7 +377,7 @@ func TestORMFindFirstTextSearchAndManyChangesOnPostgreSQL(t *testing.T) {
 		}
 		t.Skipf("docker is not available: %v %s", err, output)
 	}
-	container := fmt.Sprintf("chik-909-orm-go-%d", os.Getpid())
+	container := fmt.Sprintf("chik-orm-go-%d", os.Getpid())
 	dockerOutput(t, "run", "-d", "--rm", "--name", container, "--tmpfs", "/var/lib/postgresql/data",
 		"-e", "POSTGRES_PASSWORD=disposable", "postgres:17-alpine")
 	t.Cleanup(func() { _, _ = exec.Command("docker", "rm", "-f", container).CombinedOutput() })

@@ -6,7 +6,9 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 var keysetTable = Table{Name: "keyset_probe", Columns: []Column{
@@ -109,10 +111,78 @@ var keysetCases = []struct {
 	{"null in b", Or(Field[int32]{Name: "a"}.Gt(1), And(Field[int32]{Name: "a"}.Eq(1), Field[int32]{Name: "b"}.Gt(0))), []any{int32(1), int32(0)}, "", nil},
 }
 
+var (
+	keysetOnce              sync.Once
+	keysetContainer         string
+	keysetDockerUnavailable error
+	keysetStartErr          error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if keysetContainer != "" {
+		_, _ = exec.Command("docker", "rm", "-f", keysetContainer).CombinedOutput()
+	}
+	os.Exit(code)
+}
+
+func startKeysetPostgres() {
+	if output, err := exec.Command("docker", "info").CombinedOutput(); err != nil {
+		keysetDockerUnavailable = fmt.Errorf("%v %s", err, output)
+		return
+	}
+	container := fmt.Sprintf("chik-orm-keyset-%d", os.Getpid())
+	if output, err := exec.Command("docker", "run", "-d", "--rm", "--name", container, "--tmpfs", "/var/lib/postgresql/data",
+		"-e", "POSTGRES_PASSWORD=disposable", "postgres:17-alpine").CombinedOutput(); err != nil {
+		keysetStartErr = fmt.Errorf("docker run failed: %v %s", err, output)
+		return
+	}
+	// Record the container immediately so TestMain removes it even if readiness times out.
+	keysetContainer = container
+	// The entrypoint first runs an init server on the socket psql uses and then restarts.
+	// The log reports "ready to accept connections" once for each, so wait for the second.
+	for start := time.Now(); ; {
+		logs, _ := exec.Command("docker", "logs", container).CombinedOutput()
+		if strings.Count(string(logs), "ready to accept connections") >= 2 {
+			if probe := exec.Command("docker", "exec", container, "psql", "-U", "postgres", "-At", "-c", "select 1"); probe.Run() == nil {
+				return
+			}
+		}
+		if time.Since(start) > 90*time.Second {
+			keysetStartErr = fmt.Errorf("PostgreSQL did not start: %s", logs)
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func ensureKeysetPostgres(t *testing.T) {
+	t.Helper()
+	if os.Getenv("ORM_KEYSET_PSQL") != "" {
+		return
+	}
+	keysetOnce.Do(startKeysetPostgres)
+	if keysetDockerUnavailable != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("docker is not available in CI: %v", keysetDockerUnavailable)
+		}
+		t.Skipf("docker is not available: %v", keysetDockerUnavailable)
+	}
+	if keysetStartErr != nil {
+		t.Fatalf("failed to start PostgreSQL container: %v", keysetStartErr)
+	}
+}
+
 // keysetSQL runs one statement and returns its single column of output lines.
 func keysetSQL(t *testing.T, sql string) string {
 	t.Helper()
-	command := exec.Command("sh", "-c", os.Getenv("ORM_KEYSET_PSQL")+" -X -q -A -t -v ON_ERROR_STOP=1")
+	var command *exec.Cmd
+	if custom := os.Getenv("ORM_KEYSET_PSQL"); custom != "" {
+		command = exec.Command("sh", "-c", custom+" -X -q -A -t -v ON_ERROR_STOP=1")
+	} else {
+		ensureKeysetPostgres(t)
+		command = exec.Command("docker", "exec", "-i", keysetContainer, "psql", "-U", "postgres", "-d", "postgres", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1")
+	}
 	command.Stdin = strings.NewReader(sql)
 	output, err := command.CombinedOutput()
 	if err != nil {
@@ -130,9 +200,7 @@ func keysetLiteral(sql string, params []any) string {
 }
 
 func TestKeysetRowComparisonOnPostgres(t *testing.T) {
-	if os.Getenv("ORM_KEYSET_PSQL") == "" {
-		t.Skip("set ORM_KEYSET_PSQL to a psql command against PostgreSQL")
-	}
+	ensureKeysetPostgres(t)
 	repository := Repository{Table: keysetTable}
 	version := strings.TrimSpace(keysetSQL(t, "show server_version;"))
 	if !strings.HasPrefix(version, "17.") {
@@ -191,9 +259,7 @@ insert into keyset_probe values
 }
 
 func TestKeysetRowComparisonWithNullValues(t *testing.T) {
-	if os.Getenv("ORM_KEYSET_PSQL") == "" {
-		t.Skip("set ORM_KEYSET_PSQL to a psql command against PostgreSQL")
-	}
+	ensureKeysetPostgres(t)
 	keysetSQL(t, `drop table if exists null_probe;
 create table null_probe (a int, b int, id int);
 insert into null_probe values (1, 10, 1), (1, null, 2), (null, 10, 3), (null, null, 4), (2, null, 5), (null, 1, 6), (2, 5, 7);
@@ -216,9 +282,7 @@ insert into null_probe values (1, 10, 1), (1, null, 2), (null, 10, 3), (null, nu
 }
 
 func TestKeysetRowComparisonUsesIndexCondition(t *testing.T) {
-	if os.Getenv("ORM_KEYSET_PSQL") == "" {
-		t.Skip("set ORM_KEYSET_PSQL to a psql command against PostgreSQL")
-	}
+	ensureKeysetPostgres(t)
 	repository := Repository{Table: keysetTable}
 	keysetSQL(t, `drop table if exists keyset_index;
 create table keyset_index (a int, b int, c int, id int);
