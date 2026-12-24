@@ -5,3 +5,5 @@ func NewTestConnection(call func(string, any) ([]byte, error)) *Connection {
 	connection.call = call
 	return connection
 }
+
+var HasTransactionControl = hasTransactionControl

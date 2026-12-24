@@ -17,6 +17,7 @@ type Connection struct {
 	shareLock  bool
 	ended      bool
 	authClosed *atomic.Bool
+	split      *atomic.Bool // A reply said that a statement ended the transaction.
 	parent     *Connection
 	call       func(string, any) ([]byte, error)
 }
@@ -31,10 +32,18 @@ func WithAuthHookTransaction(transaction authhook.Transaction, run func(*Connect
 		return errors.New("invalid authentication transaction")
 	}
 	closed := new(atomic.Bool)
-	connection := &Connection{rid: rid, lease: lease, call: host.Call, authClosed: closed}
+	split := new(atomic.Bool)
+	connection := &Connection{rid: rid, lease: lease, call: host.Call, authClosed: closed, split: split}
 	// Revoke copies even when the callback replaces the original connection value.
 	defer closed.Store(true)
-	return run(connection)
+	if err := run(connection); err != nil {
+		return err
+	}
+	// The hook must not succeed although its transaction is gone.
+	if split.Load() {
+		return errTransactionControl
+	}
+	return nil
 }
 
 func (connection *Connection) active() error {
@@ -42,13 +51,23 @@ func (connection *Connection) active() error {
 		connection.parent != nil && connection.parent.ended || connection.authClosed != nil && connection.authClosed.Load() {
 		return errors.New("database connection is inactive")
 	}
+	// What a statement would do now is outside the transaction.
+	if connection.split != nil && connection.split.Load() {
+		return errTransactionControl
+	}
 	return nil
 }
 
 // Query executes generated SQL with positional parameters on the bound connection.
+// Inside a transaction it refuses SQL that would begin, end or split the
+// transaction before anything is sent: returning from the Transaction callback
+// commits it and returning an error rolls it back.
 func (connection *Connection) Query(sql string, params []any) ([]json.RawMessage, error) {
 	if err := connection.active(); err != nil {
 		return nil, err
+	}
+	if connection.lease != 0 && hasTransactionControl(sql) {
+		return nil, errTransactionControl
 	}
 	if params == nil {
 		params = []any{}
@@ -74,8 +93,22 @@ func (connection *Connection) Query(sql string, params []any) ([]json.RawMessage
 	if err != nil {
 		return nil, err
 	}
+	var tagged json.RawMessage
+	if connection.lease != 0 {
+		var command string
+		command, tagged = taggedReply(frame)
+		if endedTransactionCommand(command, sql) {
+			connection.split.Store(true)
+			return nil, errTransactionControl
+		}
+	}
 	var rows []json.RawMessage
-	if err := host.Envelope(frame, "rows", &rows); err != nil {
+	if tagged != nil {
+		err = host.Decode(tagged, &rows)
+	} else {
+		err = host.Envelope(frame, "rows", &rows)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if rows == nil {
@@ -200,7 +233,7 @@ func (connection *Connection) Transaction(run func(*Connection) error) (err erro
 	if lease < 1 || lease > host.MaxHandle {
 		return errors.New("invalid transaction lease")
 	}
-	transaction := &Connection{rid: connection.rid, lease: lease, shareLock: begun.SupportsShareLock, parent: connection, call: connection.call}
+	transaction := &Connection{rid: connection.rid, lease: lease, shareLock: begun.SupportsShareLock, split: new(atomic.Bool), parent: connection, call: connection.call}
 	defer func() {
 		if !transaction.ended {
 			err = errors.Join(err, transaction.finish("rollback"))
@@ -208,6 +241,10 @@ func (connection *Connection) Transaction(run func(*Connection) error) (err erro
 	}()
 	if err = run(transaction); err != nil {
 		return err
+	}
+	if transaction.split.Load() {
+		// The deferred rollback releases the lease.
+		return errTransactionControl
 	}
 	return transaction.finish("commit")
 }
