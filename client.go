@@ -87,9 +87,11 @@ func decodeFieldErrors(raw json.RawMessage) []FieldError {
 	return fields
 }
 
-// HTTPTransport is a transport that invokes operations against a fixed origin.
+// HTTPTransport is a transport that invokes operations against a fixed origin,
+// optionally under the fixed "/api" path prefix.
 type HTTPTransport struct {
 	origin    string
+	base      string
 	client    *http.Client
 	bearer    string
 	session   SessionStore
@@ -269,6 +271,7 @@ func WithTimeout(timeout time.Duration) HTTPTransportOption {
 }
 
 // NewHTTPTransport accepts only HTTPS or loopback HTTP origins and refuses redirects.
+// The address may carry no path, "/" or the fixed prefix "/api".
 // The per-request timeout defaults to DefaultRequestTimeout.
 func NewHTTPTransport(origin string, options ...HTTPTransportOption) (*HTTPTransport, error) {
 	return newHTTP(origin, options, nil)
@@ -295,7 +298,15 @@ func newHTTP(origin string, options []HTTPTransportOption, observe func(*http.Tr
 	loopback := (host == "::1" && (parsed.Host == "[::1]" || strings.HasPrefix(parsed.Host, "[::1]:"))) ||
 		(ipErr == nil && ip.Is4() && ip.IsLoopback() && host == ip.String())
 	secure := parsed.Scheme == "https" || (parsed.Scheme == "http" && loopback)
-	invalidPath := parsed.Path != "" && parsed.Path != "/"
+	// Operations are called at <base>/<operation>, where base is the origin
+	// followed by the fixed "/api" prefix when the address carries it.
+	prefix := ""
+	if parsed.EscapedPath() == "/api" {
+		prefix = "/api"
+	} else if parsed.EscapedPath() != "" && parsed.EscapedPath() != "/" {
+		prefix = "/"
+	}
+	invalidPath := prefix == "/"
 	if !secure || invalidPath || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(origin, "#") {
 		return nil, &ClientError{Code: CodeInvalidArgument, Message: "operation endpoint must be an HTTPS or loopback HTTP origin"}
 	}
@@ -331,6 +342,7 @@ func newHTTP(origin string, options []HTTPTransportOption, observe func(*http.Tr
 		// Serialize through url.URL so IPv6 zone identifiers keep their
 		// canonical percent encoding and the origin still round-trips.
 		origin:    (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host}).String(),
+		base:      (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host, Path: prefix}).String(),
 		refreshes: new(refreshFlights),
 		client: &http.Client{
 			Transport:     roundTripper,
@@ -689,7 +701,7 @@ func (transport *HTTPTransport) invokeOnce(ctx context.Context, operation string
 	})
 	requestCtx, client, finishRequest := conformanceRequest(ctx, transport.client, operation, len(body))
 	defer func() { finishRequest(result) }()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, transport.origin+"/"+operation, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, transport.base+"/"+operation, bytes.NewReader(body))
 	if err != nil {
 		return newTransportError(err)
 	}

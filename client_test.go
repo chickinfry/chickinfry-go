@@ -1715,3 +1715,66 @@ func TestHTTPRejectsNilTransportOption(t *testing.T) {
 		t.Fatal("nil option was accepted")
 	}
 }
+
+func TestHTTPAPISuffixAddressesOperationsUnderAPI(t *testing.T) {
+	for _, suffix := range []string{"", "/", "/api"} {
+		t.Run("address"+suffix, func(t *testing.T) {
+			want := "/ping.op"
+			if suffix == "/api" {
+				want = "/api/ping.op"
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != want {
+					t.Errorf("path = %q, want %q", r.URL.Path, want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte("{}"))
+			}))
+			defer server.Close()
+			transport, err := NewHTTPTransport(server.URL + suffix)
+			if err != nil {
+				t.Fatalf("NewHTTPTransport: %v", err)
+			}
+			if err := transport.Invoke(t.Context(), "ping.op", map[string]string{}, &struct{}{}); err != nil {
+				t.Fatalf("Invoke: %v", err)
+			}
+		})
+	}
+}
+
+func TestHTTPAddressPathnames(t *testing.T) {
+	for _, test := range []struct {
+		path    string
+		allowed bool
+	}{
+		{"", true},
+		{"/", true},
+		{"/api", true},
+		{"/api/", false},
+		{"/ap%69", false},
+		{"/API", false},
+		{"/other", false},
+		{"/other/api", false},
+	} {
+		_, err := NewHTTPTransport("https://example.com" + test.path)
+		if test.allowed && err != nil {
+			t.Errorf("https://example.com%s: %v", test.path, err)
+		}
+		if !test.allowed && err == nil {
+			t.Errorf("https://example.com%s: accepted", test.path)
+		}
+	}
+}
+
+func TestHTTPPlainHTTPRequiresLoopback(t *testing.T) {
+	for _, origin := range []string{"http://example.com", "http://192.168.1.2", "http://[2001:db8::1]"} {
+		if _, err := NewHTTPTransport(origin); err == nil {
+			t.Errorf("%s: accepted", origin)
+		}
+	}
+	for _, origin := range []string{"http://127.0.0.1:8080", "http://[::1]:8080/api"} {
+		if _, err := NewHTTPTransport(origin); err != nil {
+			t.Errorf("%s: %v", origin, err)
+		}
+	}
+}

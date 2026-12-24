@@ -60,7 +60,10 @@ func main() {
 ```
 
 `NewHTTPTransport` returns an `HTTPTransport` and accepts HTTPS origins or an explicit IP loopback HTTP origin such as
-`http://127.0.0.1:8787`; other origins are rejected. `WithBearer` returns a copy
+`http://127.0.0.1:8787`; other origins are rejected. The address may end with `/api` (for example
+`https://example.com/api`), and operations are then called as `https://example.com/api/<operation>`
+instead of `https://example.com/<operation>`. Any other path, a trailing slash after `/api`, a query
+or a fragment is rejected. `WithBearer` returns a copy
 of the transport that sends a bearer token, and `WithSession` attaches a
 `SessionStore` for automatic one-time refresh. Use `NewHTTPTransport(origin, WithTimeout(d))` with a positive duration to override `DefaultRequestTimeout` (30 seconds).
 
