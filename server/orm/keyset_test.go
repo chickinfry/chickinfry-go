@@ -131,20 +131,20 @@ func startKeysetPostgres() {
 		keysetDockerUnavailable = fmt.Errorf("%v %s", err, output)
 		return
 	}
-	container := fmt.Sprintf("chik-orm-keyset-%d", os.Getpid())
-	if output, err := exec.Command("docker", "run", "-d", "--rm", "--name", container, "--tmpfs", "/var/lib/postgresql/data",
-		"-e", "POSTGRES_PASSWORD=disposable", "postgres:17-alpine").CombinedOutput(); err != nil {
+	// Record the name first so TestMain removes the container even if docker run
+	// creates it and then fails.
+	keysetContainer = fmt.Sprintf("chik-orm-keyset-%d", os.Getpid())
+	if output, err := exec.Command("docker", "run", "-d", "--rm", "--name", keysetContainer, "--tmpfs", "/var/lib/postgresql/data",
+		"-e", "POSTGRES_PASSWORD=disposable", "--entrypoint", "sh", "postgres:17-alpine", "-c", postgresExpiryCommand).CombinedOutput(); err != nil {
 		keysetStartErr = fmt.Errorf("docker run failed: %v %s", err, output)
 		return
 	}
-	// Record the container immediately so TestMain removes it even if readiness times out.
-	keysetContainer = container
 	// The entrypoint first runs an init server on the socket psql uses and then restarts.
 	// The log reports "ready to accept connections" once for each, so wait for the second.
 	for start := time.Now(); ; {
-		logs, _ := exec.Command("docker", "logs", container).CombinedOutput()
+		logs, _ := exec.Command("docker", "logs", keysetContainer).CombinedOutput()
 		if strings.Count(string(logs), "ready to accept connections") >= 2 {
-			if probe := exec.Command("docker", "exec", container, "psql", "-U", "postgres", "-At", "-c", "select 1"); probe.Run() == nil {
+			if probe := exec.Command("docker", "exec", keysetContainer, "psql", "-U", "postgres", "-At", "-c", "select 1"); probe.Run() == nil {
 				return
 			}
 		}
@@ -172,6 +172,18 @@ func ensureKeysetPostgres(t *testing.T) {
 		t.Fatalf("failed to start PostgreSQL container: %v", keysetStartErr)
 	}
 }
+
+// postgresContainerLifetime bounds each disposable PostgreSQL container.
+// go test defaults to a 10-minute package timeout and these tests finish in
+// well under a minute, so 15 minutes outlasts a normal run without leaving a
+// container behind long if a test panics, times out, or is signalled.
+const postgresContainerLifetime = 15 * time.Minute
+
+// postgresExpiryCommand runs PostgreSQL under busybox timeout so the container
+// stops itself and --rm removes it. The trailing "; exit $?" keeps sh as PID 1;
+// without it sh execs timeout, busybox timeout execs PostgreSQL as PID 1, and
+// SIGKILL sent from inside the container PID namespace is ignored.
+var postgresExpiryCommand = fmt.Sprintf("timeout -s KILL %d docker-entrypoint.sh postgres; exit $?", int(postgresContainerLifetime/time.Second))
 
 // keysetSQL runs one statement and returns its single column of output lines.
 func keysetSQL(t *testing.T, sql string) string {

@@ -1014,6 +1014,7 @@ func (repository Repository) Increment(key map[string]any, amounts map[string]in
 // does not match the condition. Amounts must be nonempty; patch may be nil or
 // empty to only increment. Example:
 //
+//	columns := ctx.DB.Organizations.Columns()
 //	ctx.DB.Organizations.IncrementIf(key, columns.Weight.Lt(5), OrganizationsIncrement{Weight: orm.Optional[int32]{Set: true, Value: 1}}, OrganizationsUpdate{})
 func (repository Repository) IncrementIf(key map[string]any, condition Filter, amounts map[string]int32, patch map[string]any) (json.RawMessage, error) {
 	if len(amounts) == 0 {

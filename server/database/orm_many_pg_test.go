@@ -378,9 +378,18 @@ func TestORMFindFirstTextSearchAndManyChangesOnPostgreSQL(t *testing.T) {
 		t.Skipf("docker is not available: %v %s", err, output)
 	}
 	container := fmt.Sprintf("chik-orm-go-%d", os.Getpid())
-	dockerOutput(t, "run", "-d", "--rm", "--name", container, "--tmpfs", "/var/lib/postgresql/data",
-		"-e", "POSTGRES_PASSWORD=disposable", "postgres:17-alpine")
+	// Record the name first so the cleanup removes the container even if docker
+	// run creates it and then fails.
 	t.Cleanup(func() { _, _ = exec.Command("docker", "rm", "-f", container).CombinedOutput() })
+	// go test defaults to a 10-minute package timeout and this test finishes in
+	// well under a minute, so 15 minutes outlasts a normal run without leaving a
+	// container behind long if it panics, times out, or is signalled.
+	const postgresContainerLifetime = 15 * time.Minute
+	// The trailing "; exit $?" keeps sh as PID 1 so busybox timeout does not exec
+	// PostgreSQL as PID 1, where SIGKILL from inside the PID namespace is ignored.
+	expiryCommand := fmt.Sprintf("timeout -s KILL %d docker-entrypoint.sh postgres; exit $?", int(postgresContainerLifetime/time.Second))
+	dockerOutput(t, "run", "-d", "--rm", "--name", container, "--tmpfs", "/var/lib/postgresql/data",
+		"-e", "POSTGRES_PASSWORD=disposable", "--entrypoint", "sh", "postgres:17-alpine", "-c", expiryCommand)
 	// The entrypoint first runs an init server on the socket psql uses and then restarts.
 	// The log reports "ready to accept connections" once for each, so wait for the second.
 	for start := time.Now(); ; {
@@ -534,7 +543,7 @@ create table members (id uuid primary key, organization_id uuid not null referen
 	}
 	t.Logf("text search: %d cases match PostgreSQL", len(searchCases)+6)
 
-	// Text search under a table alias (#96) must produce the same rows on PostgreSQL.
+	// Text search under a table alias must produce the same rows on PostgreSQL.
 	for _, test := range []struct {
 		label  string
 		filter orm.Filter
@@ -934,7 +943,27 @@ create table members (id uuid primary key, organization_id uuid not null referen
 			results[index] = workerResult{row: row, err: err}
 		}(i)
 	}
+	// Hold the row on locker before releasing the workers, then poll
+	// pg_stat_activity from a separate non-transactional observer connection
+	// (a transaction would return a cached snapshot) until all 20 statements
+	// are waiting for the row lock.
+	locker := startSession(t, container)
+	observer := startSession(t, container)
+	locker.run(t, "begin")
+	locker.run(t, "select weight from organizations where id = '"+organizationRows[0].ID+"' for update")
 	close(ready)
+	lockWaitDeadline := time.Now().Add(30 * time.Second)
+	for {
+		lines := observer.run(t, "select count(*) from pg_stat_activity where datname = current_database() and state = 'active' and wait_event_type = 'Lock' and query like '%organizations%' and pid <> pg_backend_pid()")
+		if len(lines) == 1 && lines[0] == strconv.Itoa(workers) {
+			break
+		}
+		if time.Now().After(lockWaitDeadline) {
+			_, _ = locker.runErr("rollback")
+			t.Fatalf("waiting for %d lock waits in pg_stat_activity, got %q", workers, lines)
+		}
+	}
+	locker.run(t, "commit")
 	wait.Wait()
 
 	var weights []int32
